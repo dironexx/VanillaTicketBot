@@ -74,6 +74,7 @@ async def _safe_send_interaction(
     content: Optional[str] = None,
     *,
     embed: Optional[discord.Embed] = None,
+    view: Optional[ui.View] = None,
     ephemeral: bool = True,
 ) -> bool:
     """Универсальная отправка ответа на интеракцию (response -> followup) без Unhandled Exceptions."""
@@ -82,6 +83,8 @@ async def _safe_send_interaction(
         kwargs["content"] = content
     if embed is not None:
         kwargs["embed"] = embed
+    if view is not None:
+        kwargs["view"] = view
 
     if not interaction.response.is_done():
         try:
