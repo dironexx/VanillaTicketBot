@@ -637,6 +637,40 @@ TICKET_TOPICS: dict[str, dict[str, Any]] = {
 }
 
 
+async def _check_user_can_create_ticket(
+    guild: discord.Guild,
+    user: discord.Member,
+    db: DatabaseManager,
+) -> Optional[str]:
+    """Проверяет ЧС и наличие уже открытого тикета (заодно чистит удалённые каналы)."""
+    bl_reason = await _async_db_call(db.is_ticket_blacklisted, user.id)
+    if bl_reason is not None:
+        reason_text = bl_reason or "Не указана"
+        return f"Вам заблокирован доступ к созданию обращений.\n**Причина:** {reason_text}"
+
+    if await _async_db_call(db.user_has_open_ticket, user.id):
+        active_rows = await _async_db_call(db.get_all_active_tickets)
+        existing_channel: Optional[discord.TextChannel] = None
+        stale_channel_ids: list[int] = []
+        for row in active_rows:
+            row_ch_id, row_user_id = row[0], row[1]
+            if row_user_id != user.id:
+                continue
+            ch = guild.get_channel(row_ch_id)
+            if isinstance(ch, discord.TextChannel):
+                existing_channel = ch
+            else:
+                stale_channel_ids.append(row_ch_id)
+
+        for stale_id in stale_channel_ids:
+            await _async_db_call(db.delete_ticket, stale_id)
+
+        if existing_channel is not None:
+            return f"У вас уже есть активное обращение: {existing_channel.mention}."
+
+    return None
+
+
 async def create_ticket_channel(
     guild: discord.Guild,
     user: discord.Member,
@@ -648,32 +682,9 @@ async def create_ticket_channel(
         return None, "Ваше обращение уже создается, пожалуйста подождите пару секунд..."
     _CREATING_TICKETS.add(user.id)
     try:
-        # Проверка на черный список тикетов
-        bl_reason = await _async_db_call(db.is_ticket_blacklisted, user.id)
-        if bl_reason is not None:
-            reason_text = bl_reason or "Не указана"
-            return None, f"Вам заблокирован доступ к созданию обращений.\n**Причина:** {reason_text}"
-
-        if await _async_db_call(db.user_has_open_ticket, user.id):
-            # Проверяем, не был ли канал тикета удалён вручную без /close
-            active_rows = await _async_db_call(db.get_all_active_tickets)
-            existing_channel: Optional[discord.TextChannel] = None
-            stale_channel_ids: list[int] = []
-            for row in active_rows:
-                row_ch_id, row_user_id = row[0], row[1]
-                if row_user_id != user.id:
-                    continue
-                ch = guild.get_channel(row_ch_id)
-                if isinstance(ch, discord.TextChannel):
-                    existing_channel = ch
-                else:
-                    stale_channel_ids.append(row_ch_id)
-
-            for stale_id in stale_channel_ids:
-                await _async_db_call(db.delete_ticket, stale_id)
-
-            if existing_channel is not None:
-                return None, f"У вас уже есть активное обращение: {existing_channel.mention}."
+        block_msg = await _check_user_can_create_ticket(guild, user, db)
+        if block_msg:
+            return None, block_msg
 
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -803,9 +814,14 @@ class TicketTopicSelect(ui.Select):
         user = interaction.user
         if not guild or not isinstance(user, discord.Member):
             return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
-        if not await _safe_defer(interaction, ephemeral=True):
-            return
+
         topic_key = self.values[0]
+        try:
+            await interaction.response.edit_message(content="Создаю обращение...", embed=None, view=None)
+        except (discord.NotFound, discord.HTTPException, discord.InteractionResponded):
+            if not await _safe_defer(interaction, ephemeral=True):
+                return
+
         _ch, msg = await create_ticket_channel(guild, user, self.db, self.fallback_channel, topic_key=topic_key)
         try:
             await interaction.edit_original_response(content=msg, embed=None, view=None)
@@ -817,6 +833,10 @@ class TicketTopicView(ui.View):
     def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
         super().__init__(timeout=120)
         self.add_item(TicketTopicSelect(db, fallback_channel))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
+        logger.error("Ошибка в TicketTopicView (%s): %s", getattr(item, "custom_id", item), error, exc_info=error)
+        await _safe_send_interaction(interaction, "Не удалось создать обращение. Попробуйте снова.", ephemeral=True)
 
 
 class TicketPanel(ui.View):
@@ -831,6 +851,11 @@ class TicketPanel(ui.View):
 
         if not guild or not isinstance(user, discord.Member):
             await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
+            return
+
+        block_msg = await _check_user_can_create_ticket(guild, user, self.db)
+        if block_msg:
+            await _safe_send_interaction(interaction, block_msg, ephemeral=True)
             return
 
         fallback = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
@@ -1310,12 +1335,13 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         if self.db.is_ticket_channel(ctx.channel.id):
             return await ctx.send("Вы уже находитесь внутри обращения.", ephemeral=True)
 
-        if ctx.interaction:
-            await ctx.defer(ephemeral=True)
+        block_msg = await _check_user_can_create_ticket(ctx.guild, ctx.author, self.db)
+        if block_msg:
+            return await ctx.send(block_msg, ephemeral=True)
 
         fallback = ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None
-        ticket_channel, msg = await create_ticket_channel(ctx.guild, ctx.author, self.db, fallback)
-        await ctx.send(msg, ephemeral=True)
+        view = TicketTopicView(self.db, fallback)
+        await ctx.send("Выберите тему обращения из списка ниже:", view=view, ephemeral=True)
 
     # --- ЗАКРЫТИЕ ТИКЕТА ---
     @commands.hybrid_command(name="close", aliases=["закрыть", "клоз"], description="Закрыть текущее обращение")
@@ -1991,6 +2017,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         has_open = any(
             t.get("status") == "open"
             and t.get("dc_channel_id")
+            and str(t["dc_channel_id"]).isdigit()
             and after.guild.get_channel(int(t["dc_channel_id"])) is not None
             for t in tickets
         )

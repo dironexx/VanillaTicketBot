@@ -368,6 +368,10 @@ class BridgeLogicTests(unittest.TestCase):
         self.assertIn("report", TICKET_TOPICS)
         self.assertIn("unban", TICKET_TOPICS)
 
+        import inspect
+        from cogs.tickets import _safe_send_interaction
+        self.assertIn("view", inspect.signature(_safe_send_interaction).parameters)
+
     def test_ticket_timeout_transfers_to_mute_role(self):
         import asyncio
         import tempfile
