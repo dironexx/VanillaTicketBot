@@ -589,49 +589,74 @@ _TICKET_CREATE_LOCK = asyncio.Lock()
 
 
 TICKET_TOPICS: dict[str, dict[str, Any]] = {
-    "report": {
-        "label": "Жалоба на игрока",
-        "desc": "Нарушение правил, гриферство, читы или оскорбления",
-        "hints": [
-            "Ваш никнейм и никнейм нарушителя",
-            "Краткое описание ситуации и примерное время",
-            "Скриншоты, видео или координаты (если есть)",
-        ],
-    },
-    "bug": {
-        "label": "Баг / Проблема",
-        "desc": "Техническая ошибка, пропажа вещей или сбой сервера",
-        "hints": [
-            "Ваш никнейм на сервере",
-            "Что произошло и как воспроизвести ошибку",
-            "Координаты, время и скриншоты",
-        ],
-    },
-    "donate": {
-        "label": "Донат / Магазин",
-        "desc": "Вопросы по покупкам, привилегиям и оплате",
-        "hints": [
-            "Ваш никнейм на сервере",
-            "Что именно и когда вы приобретали",
-            "Чек или номер заказа (если есть)",
-        ],
-    },
-    "unban": {
-        "label": "Заявка на разбан",
-        "desc": "Обжалование бана или мута",
-        "hints": [
-            "Ваш никнейм на сервере",
-            "Кто и за что выдал наказание",
-            "Почему считаете нужным пересмотреть решение",
-        ],
-    },
-    "other": {
-        "label": "Другое",
-        "desc": "Общий вопрос или предложение администрации",
+    "help": {
+        "label": "Помощь",
+        "emoji": "🆘",
+        "desc": "Вопросы о сервере, правилах, игровом процессе, технические проблемы и предложения",
         "hints": [
             "Ваш никнейм на сервере",
             "Подробное описание вопроса или предложения",
             "Скриншоты или ссылки (если требуются)",
+        ],
+    },
+    "report": {
+        "label": "Жалоба на игрока",
+        "emoji": "⚠️",
+        "desc": "Сообщи о нарушении правил. Укажи ник игрока, время и приложи доказательства",
+        "hints": [
+            "Ваш никнейм и никнейм нарушителя",
+            "Примерное время и описание ситуации",
+            "Скриншоты, видео или координаты (если есть)",
+        ],
+    },
+    "mod_report": {
+        "label": "Жалоба на модерацию",
+        "emoji": "⚖️",
+        "desc": "Обжалование действий сотрудника или сообщение о некорректной работе модерации",
+        "hints": [
+            "Ваш никнейм и ник сотрудника модерации",
+            "Дата, время и суть ситуации или выданного наказания",
+            "Скриншоты переписки или другие доказательства",
+        ],
+    },
+    "account": {
+        "label": "Аккаунт",
+        "emoji": "👤",
+        "desc": "Проблемы со входом, привязкой, сменой ника или переносом покупок",
+        "hints": [
+            "Ваш текущий и прошлый (если менялся) никнейм",
+            "В чём именно заключается проблема с аккаунтом",
+            "Чек или подтверждение владения (если требуется)",
+        ],
+    },
+    "shop_rent": {
+        "label": "Аренда магазина",
+        "emoji": "🛒",
+        "desc": "Аренда или продление места на рынке. Здесь же можно предложить общественную постройку",
+        "hints": [
+            "Ваш никнейм на сервере",
+            "Номер торговой точки, срок аренды или идея постройки",
+            "Координаты или скриншоты (если есть)",
+        ],
+    },
+    "event": {
+        "label": "Организация ивента",
+        "emoji": "🎪",
+        "desc": "Предложи собственный ивент, обсуди его проведение и помощь администрации с подготовкой.",
+        "hints": [
+            "Ваш никнейм и примерная дата проведения",
+            "Идея, правила и формат ивента",
+            "Какая помощь требуется от администрации",
+        ],
+    },
+    "tech": {
+        "label": "Техническая поддержка",
+        "emoji": "🛠️",
+        "desc": "Проблемы со входом, клиентом, модами, голосовым чатом и другими неисправностями.",
+        "hints": [
+            "Ваш никнейм на сервере и версия игры/сборки",
+            "Описание ошибки, краша или проблемы с подключением",
+            "Логи, скриншот ошибки или код ответа (если есть)",
         ],
     },
 }
@@ -676,7 +701,7 @@ async def create_ticket_channel(
     user: discord.Member,
     db: DatabaseManager,
     fallback_channel: Optional[discord.TextChannel] = None,
-    topic_key: str = "other",
+    topic_key: str = "help",
 ) -> tuple[Optional[discord.TextChannel], str]:
     if user.id in _CREATING_TICKETS:
         return None, "Ваше обращение уже создается, пожалуйста подождите пару секунд..."
@@ -747,7 +772,7 @@ async def create_ticket_channel(
         if target_category and isinstance(target_category, discord.CategoryChannel) and len(target_category.channels) >= 50:
             target_category = None
 
-        topic_meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["other"])
+        topic_meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["help"])
         topic_label = topic_meta["label"]
         hints_block = "\n".join(f"• {h}" for h in topic_meta["hints"])
 
@@ -802,7 +827,12 @@ async def create_ticket_channel(
 class TicketTopicSelect(ui.Select):
     def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
         options = [
-            discord.SelectOption(label=meta["label"], value=key, description=meta["desc"])
+            discord.SelectOption(
+                label=meta["label"],
+                value=key,
+                description=meta["desc"],
+                emoji=meta.get("emoji"),
+            )
             for key, meta in TICKET_TOPICS.items()
         ]
         super().__init__(placeholder="Выберите тему обращения...", min_values=1, max_values=1, options=options)
@@ -844,8 +874,22 @@ class TicketPanel(ui.View):
         super().__init__(timeout=None)
         self.db = db
 
-    @ui.button(label="Создать обращение", style=discord.ButtonStyle.primary, custom_id="persistent_create_ticket_btn")
-    async def create_ticket(self, interaction: discord.Interaction, button: ui.Button):
+    @ui.select(
+        placeholder="Выберите тему обращения...",
+        min_values=1,
+        max_values=1,
+        custom_id="persistent_ticket_topic_select",
+        options=[
+            discord.SelectOption(
+                label=meta["label"],
+                value=key,
+                description=meta["desc"],
+                emoji=meta.get("emoji"),
+            )
+            for key, meta in TICKET_TOPICS.items()
+        ],
+    )
+    async def select_topic(self, interaction: discord.Interaction, select: ui.Select):
         user = interaction.user
         guild = interaction.guild
 
@@ -853,19 +897,21 @@ class TicketPanel(ui.View):
             await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
             return
 
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer(ephemeral=True, thinking=True)
+            except (discord.NotFound, discord.HTTPException, discord.InteractionResponded):
+                pass
+
         block_msg = await _check_user_can_create_ticket(guild, user, self.db)
         if block_msg:
             await _safe_send_interaction(interaction, block_msg, ephemeral=True)
             return
 
+        topic_key = select.values[0]
         fallback = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
-        view = TicketTopicView(self.db, fallback)
-        await _safe_send_interaction(
-            interaction,
-            "Выберите тему обращения из списка ниже:",
-            view=view,
-            ephemeral=True,
-        )
+        _ch, msg = await create_ticket_channel(guild, user, self.db, fallback, topic_key=topic_key)
+        await _safe_send_interaction(interaction, msg, ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
         logger.error("Ошибка в TicketPanel (%s): %s", getattr(item, "custom_id", item), error, exc_info=error)

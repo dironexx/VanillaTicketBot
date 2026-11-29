@@ -365,8 +365,9 @@ class BridgeLogicTests(unittest.TestCase):
         self.assertIsNotNone(PHISHING_REGEX.search("https://discrod-nitro.ru/gift"))
         self.assertIsNone(PHISHING_REGEX.search("https://vanillaland.fun"))
         self.assertGreaterEqual(len(SERVER_RULES), 8)
-        self.assertIn("report", TICKET_TOPICS)
-        self.assertIn("unban", TICKET_TOPICS)
+        for key in ("help", "report", "mod_report", "account", "shop_rent", "event", "tech"):
+            self.assertIn(key, TICKET_TOPICS)
+            self.assertLessEqual(len(TICKET_TOPICS[key]["desc"]), 100)
 
         import inspect
         from cogs.tickets import _safe_send_interaction
