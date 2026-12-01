@@ -251,3 +251,8 @@ class Config:
     BRIDGE_ENABLE_ALTS_CHECK: bool = _env_bool("BRIDGE_ENABLE_ALTS_CHECK", False)
     BRIDGE_ENABLE_MAINTENANCE_SYNC: bool = _env_bool("BRIDGE_ENABLE_MAINTENANCE_SYNC", False)
     BRIDGE_ENABLE_STATS_CHANNELS: bool = _env_bool("BRIDGE_ENABLE_STATS_CHANNELS", True)
+
+    # --- PTERODACTYL CLIENT API (команды прокси-сервера Velocity) ---
+    PTERODACTYL_URL: str = os.getenv("PTERODACTYL_URL", "").strip().rstrip("/")
+    PTERODACTYL_API_KEY: str = os.getenv("PTERODACTYL_API_KEY", "").strip()
+    PTERODACTYL_PROXY_SERVER_ID: str = os.getenv("PTERODACTYL_PROXY_SERVER_ID", "0ecc2801").strip()

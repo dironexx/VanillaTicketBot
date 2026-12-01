@@ -188,7 +188,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         self.site: Optional[web.TCPSite] = None
 
         self.active_sockets: Set[web.WebSocketResponse] = set()
-        self.proxy_sockets: Set[web.WebSocketResponse] = set()
         self._sockets_lock: asyncio.Lock = asyncio.Lock()
         self._background_tasks: Set[asyncio.Task] = set()
 
@@ -577,25 +576,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             if sockets_to_remove:
                 self.active_sockets.difference_update(sockets_to_remove)
 
-    async def broadcast_proxy_packet(self, payload: dict):
-        """Отправка JSON пакета на подключённый Velocity-прокси (VanillaProxyBridge)."""
-        if not self.proxy_sockets:
-            return
-        raw_json = json.dumps(payload, ensure_ascii=False)
-        async with self._sockets_lock:
-            dead = set()
-            for ws in self.proxy_sockets:
-                if ws.closed:
-                    dead.add(ws)
-                    continue
-                try:
-                    await ws.send_str(raw_json)
-                except Exception as e:
-                    logger.warning("Ошибка отправки пакета в сокет прокси: %s", e)
-                    dead.add(ws)
-            if dead:
-                self.proxy_sockets.difference_update(dead)
-
     # --- WEBSOCKET HANDLER ---
     async def websocket_handler(self, request: web.Request) -> web.WebSocketResponse:
         token = request.headers.get("Authorization", "").replace("Bearer ", "").strip() or request.query.get("token", "").strip()
@@ -603,38 +583,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not secret or not token or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
             logger.warning("Попытка подключения к мосту с неверным токеном от %s", request.remote)
             return web.Response(status=401, text="Unauthorized: Invalid token")
-
-        role = (request.query.get("role") or request.headers.get("X-Bridge-Role") or "").strip().lower()
-        if role == "proxy":
-            async with self._sockets_lock:
-                old_proxy = list(self.proxy_sockets)
-                self.proxy_sockets.clear()
-            for old_ws in old_proxy:
-                try:
-                    if not old_ws.closed:
-                        await old_ws.close()
-                except Exception:
-                    pass
-
-            ws = web.WebSocketResponse(heartbeat=60.0, receive_timeout=None, max_msg_size=4 * 1024 * 1024)
-            await ws.prepare(request)
-            async with self._sockets_lock:
-                self.proxy_sockets.add(ws)
-            logger.info("Velocity прокси-сервер подключился к мосту (%s)", request.remote)
-            try:
-                async for msg in ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        try:
-                            data = json.loads(msg.data)
-                            if str(data.get("type", "")).lower() == "ping":
-                                await ws.send_str(json.dumps({"type": "pong", "ts": data.get("ts")}))
-                        except Exception:
-                            pass
-            finally:
-                async with self._sockets_lock:
-                    self.proxy_sockets.discard(ws)
-                logger.info("Velocity прокси-сервер отключился от моста.")
-            return ws
 
         # Принудительно очищаем и закрываем старые сокеты, предотвращая задваивание сообщений
         async with self._sockets_lock:
@@ -3174,6 +3122,37 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         await ctx.send(embed=embed)
 
     # --- ИГРОВЫЕ КОМАНДЫ НАКАЗАНИЙ ИЗ DISCORD (ПРЕФИКС m) ---
+    async def _send_pterodactyl_command(self, command: str) -> tuple[bool, str]:
+        """Отправляет команду в консоль прокси-сервера Velocity через официальный Pterodactyl Client API."""
+        ptero_url = (getattr(Config, "PTERODACTYL_URL", "") or os.getenv("PTERODACTYL_URL", "")).strip().rstrip("/")
+        ptero_key = (getattr(Config, "PTERODACTYL_API_KEY", "") or os.getenv("PTERODACTYL_API_KEY", "")).strip()
+        server_id = (getattr(Config, "PTERODACTYL_PROXY_SERVER_ID", "") or os.getenv("PTERODACTYL_PROXY_SERVER_ID", "")).strip()
+
+        if not ptero_url or not ptero_key or not server_id:
+            return False, (
+                "Не настроен Pterodactyl API. Укажите `PTERODACTYL_URL`, `PTERODACTYL_API_KEY` "
+                "и `PTERODACTYL_PROXY_SERVER_ID` в `.env`."
+            )
+
+        endpoint = f"{ptero_url}/api/client/servers/{server_id}/command"
+        headers = {
+            "Authorization": f"Bearer {ptero_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=10.0)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(endpoint, json={"command": command}, headers=headers) as resp:
+                    if 200 <= resp.status < 300:
+                        return True, ""
+                    body = (await resp.text())[:200]
+                    logger.warning("Pterodactyl API вернул статус %s: %s", resp.status, body)
+                    return False, f"Ошибка Pterodactyl API (HTTP {resp.status}). Проверьте ключ и ID сервера."
+        except Exception as exc:
+            logger.error("Ошибка запроса к Pterodactyl API: %s", exc)
+            return False, f"Не удалось подключиться к Pterodactyl API: `{exc}`"
+
     async def _run_mc_punishment(
         self,
         ctx: commands.Context,
@@ -3184,11 +3163,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     ):
         if not is_mod_or_admin(ctx):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
-        if not self.proxy_sockets:
-            return await ctx.send(
-                "Прокси-сервер Velocity (`VanillaProxyBridge`) не подключён к мосту.",
-                ephemeral=True,
-            )
 
         clean_target = (target or "").strip()
         if not clean_target or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
@@ -3196,7 +3170,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         clean_args = re.sub(r"[\r\n]+", " ", (args or "")).strip()[:200]
         full_cmd = f"{mc_cmd} {clean_target}" + (f" {clean_args}" if clean_args else "")
-        await self.broadcast_proxy_packet({"type": "execute_proxy_command", "command": full_cmd})
+
+        if ctx.interaction:
+            await ctx.defer(ephemeral=False)
+
+        ok, err_msg = await self._send_pterodactyl_command(full_cmd)
+        if not ok:
+            return await ctx.send(err_msg, ephemeral=True)
 
         desc = f"• **Цель:** `{clean_target}`\n• **Команда:** `{full_cmd}`"
         if clean_args:
