@@ -949,22 +949,22 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                     clean_player = discord.utils.escape_markdown(str(player))
                     skin_url = get_skin_avatar_url(player, skin, self.db)
                     embed = discord.Embed(
-                        description=f"🟢 **{clean_player}** подключился к серверу (`{self.mc_online}/{self.mc_max}`)",
+                        description=f"**{clean_player}** вошёл в игру — онлайн `{self.mc_online}/{self.mc_max}`",
                         color=Colors.GREEN,
                         timestamp=datetime.now(timezone.utc),
                     )
                     if skin_url:
-                        embed.set_author(name=f"{player} • Вход в игру", icon_url=skin_url)
+                        embed.set_author(name=f"{player} • Вход", icon_url=skin_url)
                     else:
-                        embed.set_author(name=f"{player} • Вход в игру")
+                        embed.set_author(name=f"{player} • Вход")
                     embed.set_footer(text="Vanilla Land • События")
                     await events_ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
                     # Проверка медиа/стримера
                     if self.is_streamer_player(events_ch.guild, player):
                         st_embed = AG.embed(
-                            title=f"📺 Стример {clean_player} на сервере!",
-                            description=f"Медиа-участник **{clean_player}** зашёл на **Vanilla Land**. Заглядывайте в игру!",
+                            title=f"Стример {clean_player} на сервере",
+                            description=f"Медиа-участник **{clean_player}** зашёл на **Vanilla Land**.",
                             color=Colors.PURPLE,
                             thumbnail=skin_url,
                             footer="Vanilla Land • Медиа",
@@ -980,14 +980,14 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                     clean_player = discord.utils.escape_markdown(str(player))
                     skin_url = get_skin_avatar_url(player, None, self.db)
                     embed = discord.Embed(
-                        description=f"🔸 **{clean_player}** вышел с сервера (`{self.mc_online}/{self.mc_max}`)",
+                        description=f"**{clean_player}** вышел с сервера — онлайн `{self.mc_online}/{self.mc_max}`",
                         color=Colors.DARK,
                         timestamp=datetime.now(timezone.utc),
                     )
                     if skin_url:
-                        embed.set_author(name=f"{player} • Выход с сервера", icon_url=skin_url)
+                        embed.set_author(name=f"{player} • Выход", icon_url=skin_url)
                     else:
-                        embed.set_author(name=f"{player} • Выход с сервера")
+                        embed.set_author(name=f"{player} • Выход")
                     embed.set_footer(text="Vanilla Land • События")
                     await events_ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
@@ -1013,14 +1013,14 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 skin_url = get_skin_avatar_url(player, None, self.db)
                 world_ru = {"world": "Верхний мир", "world_nether": "Незер", "world_the_end": "Энд"}.get(str(world), str(world))
                 embed = discord.Embed(
-                    description=f"💀 {translated_death}",
-                    color=Colors.RED,
+                    description=translated_death,
+                    color=0xC0392B,
                     timestamp=datetime.now(timezone.utc),
                 )
                 if skin_url:
-                    embed.set_author(name=f"{player} • Погиб в игре", icon_url=skin_url)
+                    embed.set_author(name=f"{player} • Смерть", icon_url=skin_url)
                 else:
-                    embed.set_author(name=f"{player} • Погиб в игре")
+                    embed.set_author(name=f"{player} • Смерть")
                 embed.set_footer(text=f"Vanilla Land • {world_ru}")
                 await events_ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
@@ -2786,8 +2786,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 )
             elif selected_season == active_season:
                 embed = discord.Embed(
-                    title="⏳ Обновление статистики",
-                    description="Сервер сейчас подготавливает свежие данные лидерборда. Попробуйте через пару секунд.",
+                    title="Обновление статистики",
+                    description="Сервер подготавливает данные лидерборда. Попробуйте через пару секунд.",
                     color=Colors.YELLOW,
                 )
             else:
@@ -2837,7 +2837,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         self.db.reset_top_deaths()
         await self.broadcast_packet({"type": "reset_top_cache"})
         await ctx.send(
-            f"✅ **{current_season} сезон** сохранён в архив, статистика топа и смертей сброшена. Активен **{new_season} сезон**.",
+            f"**{current_season} сезон** сохранён в архив, статистика топа и смертей сброшена. Активен **{new_season} сезон**.",
             ephemeral=True,
         )
 
@@ -2882,11 +2882,11 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             death_coords = self.db.get_death_coords(clean_name)
             avatar_url = get_skin_avatar_url(clean_name, None, self.db)
 
-            desc = (
-                "*Игрок сейчас оффлайн. Показаны данные из базы сервера.*"
-                if self.active_sockets
-                else "*Сервер Minecraft сейчас недоступен. Показаны сохранённые данные моста.*"
-            )
+            if self.active_sockets:
+                desc = "Игрок сейчас оффлайн или статистика ещё не собрана."
+            else:
+                desc = "Сервер Minecraft сейчас недоступен. Показаны локальные данные."
+
             embed = discord.Embed(
                 title=f"Профиль игрока • {clean_name}",
                 description=desc,
@@ -2894,17 +2894,21 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 timestamp=datetime.now(timezone.utc),
             )
             embed.set_thumbnail(url=avatar_url)
-            embed.add_field(name="Статус", value="Не на сервере", inline=True)
-            embed.add_field(name="💀 Смертей в базе", value=f"`{death_count}` (Посл: {last_death})", inline=True)
+            embed.add_field(name="Статус", value="Оффлайн", inline=True)
+            if death_count > 0:
+                last_text = f" (посл.: {last_death})" if last_death and last_death != "Нет смертей" else ""
+                embed.add_field(name="Смертей в базе", value=f"`{death_count}`{last_text}", inline=True)
+            else:
+                embed.add_field(name="Игровая статистика", value="Данные появятся после входа игрока на сервер", inline=True)
+
             if death_coords:
                 embed.add_field(
-                    name="Координаты гибели",
-                    value=f"`{death_coords['world']}` [X: `{death_coords['x']}`, Y: `{death_coords['y']}`, Z: `{death_coords['z']}`] в {death_coords['time']}",
+                    name="Последняя гибель",
+                    value=f"`{death_coords['world']}` [X: `{death_coords['x']}`, Y: `{death_coords['y']}`, Z: `{death_coords['z']}`] • {death_coords['time']}",
                     inline=False,
                 )
             embed.set_footer(text="Vanilla Land • Профиль")
-            view = ProfileView(self, clean_name, None)
-            return await ctx.send(embed=embed, view=view)
+            return await ctx.send(embed=embed)
 
         is_online = data.get("online", False)
         actual_name = data.get("player", clean_name)
@@ -3023,8 +3027,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             )
 
         embed.set_footer(text="Vanilla Land • Профиль игрока")
-        view = ProfileView(self, actual_name, skin_hash)
-        await ctx.send(embed=embed, view=view)
+        await ctx.send(embed=embed)
 
     # --- КОМАНДА /playtime ИЛИ !время_в_игре ---
     @commands.hybrid_command(
@@ -3038,7 +3041,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             await ctx.defer()
 
         clean_name = (player_name or ctx.author.display_name).strip()
-        season_data = await self.get_season_top_data(4)
+        active_season = self.db.get_active_season()
+        season_data = await self.get_season_top_data(active_season)
         pt_list = (season_data or {}).get("playtime", []) if isinstance(season_data, dict) else []
 
         rank = None
@@ -3058,23 +3062,27 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 actual_name = pdata.get("player", clean_name)
 
         if playtime_ticks is None:
-            return await ctx.send(f"Данные по времени игры для `{clean_name}` за текущий сезон не найдены.", ephemeral=True)
+            return await ctx.send(f"Данные по времени игры для `{clean_name}` за {active_season} сезон не найдены.", ephemeral=True)
 
-        total_min = playtime_ticks // 1200
-        days, rem_min = divmod(total_min, 1440)
-        hours, mins = divmod(rem_min, 60)
-        if days > 0:
-            pt_human = f"{days} д. {hours} ч. {mins} мин."
-        elif hours > 0:
-            pt_human = f"{hours} ч. {mins} мин."
+        total_sec = max(0, int(playtime_ticks)) // 20
+        if 0 < total_sec < 60:
+            pt_human = f"{total_sec} сек."
         else:
-            pt_human = f"{mins} мин."
+            total_min = total_sec // 60
+            days, rem_min = divmod(total_min, 1440)
+            hours, mins = divmod(rem_min, 60)
+            if days > 0:
+                pt_human = f"{days} д. {hours} ч. {mins} мин."
+            elif hours > 0:
+                pt_human = f"{hours} ч. {mins} мин."
+            else:
+                pt_human = f"{mins} мин."
 
-        rank_str = f"#{rank} в рейтинге (4 сезон)" if rank else "Вне топ-10 (4 сезон)"
+        rank_str = f"#{rank} в рейтинге ({active_season} сезон)" if rank else f"Вне топ-10 ({active_season} сезон)"
         embed = AG.embed(
             title=f"Время в игре • {actual_name}",
             description=(
-                f"• **Наиграно (4 сезон):** `{pt_human}`\n"
+                f"• **Наиграно ({active_season} сезон):** `{pt_human}`\n"
                 f"• **Позиция в топе:** `{rank_str}`"
             ),
             color=Colors.BLUE,
@@ -3979,7 +3987,9 @@ class TopLeaderboardView(ui.View):
             return self._build_summary_embed()
 
     def _format_time(self, ticks: int) -> str:
-        total_seconds = ticks // 20
+        total_seconds = max(0, int(ticks)) // 20
+        if 0 < total_seconds < 60:
+            return f"{total_seconds} сек."
         hours = total_seconds // 3600
         minutes = (total_seconds % 3600) // 60
         days = hours // 24
@@ -3995,48 +4005,41 @@ class TopLeaderboardView(ui.View):
         embed = discord.Embed(
             title=f"Доска почёта • {self.season} сезон",
             description=(
-                f"Главные рекорды и лидеры сервера по ключевым направлениям ({self.season} сезон).\n"
-                "*Нажимайте кнопки ниже, чтобы открыть подробный ТОП-10 или переключить сезон.*"
+                f"Лидеры сервера за {self.season} сезон по ключевым категориям.\n"
+                "Выберите категорию или сезон ниже."
             ),
             color=Colors.GOLD,
             timestamp=datetime.now(timezone.utc),
         )
 
-        # 1. Время (во всю ширину, чтобы не было рваных переносов строк)
+        # 1. Время (во всю ширину)
         pt_list = self.data.get("playtime", [])
         if pt_list:
-            lines = []
-            for i, it in enumerate(pt_list[:3]):
-                lines.append(f"`#{i+1}` **{it['player']}** — {self._format_time(it.get('value', 0))}")
+            lines = [
+                f"`#{i+1}` **{it['player']}** — {self._format_time(it.get('value', 0))}"
+                for i, it in enumerate(pt_list[:5])
+            ]
             embed.add_field(name="Время в игре", value="\n".join(lines), inline=False)
 
-        # 2-3. Алмазы и Незерит (ровный ряд, неразрывные пробелы)
+        # 2-3. Алмазы и Незерит
         dia_list = self.data.get("diamonds", [])
         deb_list = self.data.get("debris", [])
-        if dia_list or deb_list:
-            if dia_list:
-                lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0шт." for i, it in enumerate(dia_list[:3])]
-                embed.add_field(name="Алмазные руды", value="\n".join(lines), inline=True)
-            if deb_list:
-                lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0шт." for i, it in enumerate(deb_list[:3])]
-                embed.add_field(name="Древние обломки", value="\n".join(lines), inline=True)
-            if not (dia_list and deb_list):
-                embed.add_field(name="\u200b", value="\u200b", inline=True)
-            embed.add_field(name="\u200b", value="\u200b", inline=True)
+        if dia_list:
+            lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0шт." for i, it in enumerate(dia_list[:3])]
+            embed.add_field(name="Алмазные руды", value="\n".join(lines), inline=True)
+        if deb_list:
+            lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0шт." for i, it in enumerate(deb_list[:3])]
+            embed.add_field(name="Древние обломки", value="\n".join(lines), inline=True)
 
-        # 4-5. PvP и Смерти (ровный ряд, неразрывные пробелы)
+        # 4-5. PvP и Смерти
         kills_list = self.data.get("kills", [])
         deaths_list = self.data.get("deaths", [])
-        if kills_list or deaths_list:
-            if kills_list:
-                lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0киллов" for i, it in enumerate(kills_list[:3])]
-                embed.add_field(name="PvP Убийства", value="\n".join(lines), inline=True)
-            if deaths_list:
-                lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0раз" for i, it in enumerate(deaths_list[:3])]
-                embed.add_field(name="Смерти игроков", value="\n".join(lines), inline=True)
-            if not (kills_list and deaths_list):
-                embed.add_field(name="\u200b", value="\u200b", inline=True)
-            embed.add_field(name="\u200b", value="\u200b", inline=True)
+        if kills_list:
+            lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0киллов" for i, it in enumerate(kills_list[:3])]
+            embed.add_field(name="PvP Убийства", value="\n".join(lines), inline=True)
+        if deaths_list:
+            lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0раз" for i, it in enumerate(deaths_list[:3])]
+            embed.add_field(name="Смерти игроков", value="\n".join(lines), inline=True)
 
         if not any((pt_list, dia_list, deb_list, kills_list, deaths_list)):
             embed.description = (
@@ -4149,75 +4152,12 @@ class TopLeaderboardView(ui.View):
 
 
 class ProfileView(ui.View):
-    """Интерактивное меню профиля игрока Minecraft"""
+    """Интерактивное меню профиля игрока Minecraft (без PNG-карточки и 3D-скина)."""
     def __init__(self, bridge_cog: "BridgeCog", player_name: str, skin_hash: Optional[str] = None):
         super().__init__(timeout=180)
         self.bridge_cog = bridge_cog
         self.player_name = player_name
         self.skin_hash = skin_hash
-
-        # Ссылка на NameMC профиль
-        self.add_item(
-            ui.Button(
-                label="Скин на NameMC",
-                url=f"https://namemc.com/profile/{player_name}",
-            )
-        )
-
-    @ui.button(label="Скин в полный рост", style=discord.ButtonStyle.secondary)
-    async def view_skin_btn(self, interaction: discord.Interaction, button: ui.Button):
-        body_url = get_skin_body_url(self.player_name, self.skin_hash, self.bridge_cog.db)
-        embed = discord.Embed(
-            title=f"Внешний вид персонажа • {self.player_name}",
-            color=Colors.INDIGO,
-        )
-        embed.set_image(url=body_url)
-        embed.set_footer(text="Vanilla Land • 3D рендер скина")
-        if interaction.guild is None:
-            await interaction.response.send_message(embed=embed)
-        else:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @ui.button(label="🖼️ Карточка (PNG)", style=discord.ButtonStyle.primary)
-    async def view_card_btn(self, interaction: discord.Interaction, button: ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        from cogs.inventory_renderer import render_profile_card
-
-        cache_key = self.player_name.lower()
-        stats = {}
-        if cache_key in self.bridge_cog.cached_player_stats:
-            _, stats = self.bridge_cog.cached_player_stats[cache_key]
-
-        is_online = stats.get("online", False)
-        ticks = stats.get("playtime", 0)
-        h = ticks // 72000
-        m = (ticks % 72000) // 1200
-        playtime_str = f"{h} ч {m} мин" if ticks > 0 else "0 ч"
-
-        kills = stats.get("kills", 0)
-        deaths = stats.get("deaths", 0)
-        kd = round(kills / max(1, deaths), 2)
-        diamonds = stats.get("diamonds", 0)
-        debris = stats.get("netherite_scrap", stats.get("debris", 0))
-        lvl = stats.get("level", 0)
-        world_raw = stats.get("world", "world")
-        world_map = {"world": "Верхний мир", "world_nether": "Незеp", "world_the_end": "Энд"}
-        world_name = world_map.get(world_raw, "Верхний мир")
-
-        buf = render_profile_card(
-            player_name=self.player_name,
-            is_online=is_online,
-            playtime_str=playtime_str,
-            diamonds=diamonds,
-            debris=debris,
-            kills=kills,
-            deaths=deaths,
-            kd_ratio=kd,
-            world_name=world_name,
-            level=lvl,
-        )
-        file = discord.File(buf, filename=f"profile_{self.player_name}.png")
-        await interaction.followup.send(file=file, ephemeral=True)
 
 
 

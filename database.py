@@ -731,9 +731,10 @@ class DatabaseManager:
                 )
                 rows = cursor.fetchall()
                 if not rows:
+                    escaped = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                     cursor.execute(
-                        f"SELECT {', '.join(cols)} FROM ticket_history WHERE LOWER(user_name) LIKE LOWER(?) ORDER BY ticket_num DESC LIMIT ?",
-                        (f"%{clean}%", safe_limit),
+                        f"SELECT {', '.join(cols)} FROM ticket_history WHERE LOWER(user_name) LIKE LOWER(?) ESCAPE '\\' ORDER BY ticket_num DESC LIMIT ?",
+                        (f"%{escaped}%", safe_limit),
                     )
                     rows = cursor.fetchall()
 

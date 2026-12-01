@@ -41,11 +41,7 @@ def build_overview_embed(guild: Optional[discord.Guild], is_staff: bool) -> disc
     guild_icon = guild.icon.url if guild and guild.icon else None
     embed = AG.embed(
         title="Справочник команд • Vanilla Land",
-        description=(
-            "Добро пожаловать в центр команд **Vanilla Land**!\n\n"
-            "Выберите интересующий раздел в **выпадающем меню ниже**, чтобы просмотреть "
-            "полный список команд, их аргументы и русские аналоги."
-        ),
+        description="Выберите нужный раздел в выпадающем списке ниже.",
         footer="Vanilla Land • Навигация",
         footer_icon=guild_icon,
         thumbnail=guild_icon,
@@ -428,39 +424,6 @@ class HelpSelectView(discord.ui.View):
         self.author_id = author_id
         self.bot = bot
         self.add_item(HelpSelect(is_staff, guild, author_id))
-
-    async def _check_owner(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Эта панель открыта другим пользователем. Используйте `!help`.", ephemeral=True
-            )
-            return False
-        return True
-
-    @discord.ui.button(label="Minecraft", style=discord.ButtonStyle.secondary, row=1)
-    async def btn_mc(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_owner(interaction):
-            return
-        await interaction.response.edit_message(embed=build_bridge_embed(self.guild), view=self)
-
-    @discord.ui.button(label="Тикеты", style=discord.ButtonStyle.secondary, row=1)
-    async def btn_tickets(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_owner(interaction):
-            return
-        await interaction.response.edit_message(embed=build_tickets_embed(self.guild), view=self)
-
-    @discord.ui.button(label="Утилиты", style=discord.ButtonStyle.secondary, row=1)
-    async def btn_utils(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_owner(interaction):
-            return
-        await interaction.response.edit_message(embed=build_utility_embed(self.guild), view=self)
-
-    @discord.ui.button(label="Поиск команды", style=discord.ButtonStyle.primary, row=1)
-    async def btn_search(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_owner(interaction):
-            return
-        bot_ref = self.bot or interaction.client
-        await interaction.response.send_modal(HelpSearchModal(bot_ref, self.is_staff))
 
 
 SERVER_RULES: list[dict[str, str]] = [

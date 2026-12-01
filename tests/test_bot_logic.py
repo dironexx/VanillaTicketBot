@@ -418,6 +418,33 @@ class BridgeLogicTests(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
+    def test_topic_ping_roles_and_inline_transcript(self):
+        import tempfile
+        import os
+        from database import DatabaseManager
+        from cogs.tickets import get_ticket_ping_role_ids, format_transcript_inline
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        fd_txt, txt_path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd_txt)
+        try:
+            db = DatabaseManager(db_path)
+            db.set_setting("ticket_ping_role_ids", "111,222")
+            db.set_setting("ticket_ping_role_ids:tech", "333")
+            self.assertEqual(get_ticket_ping_role_ids(db, "tech"), [333])
+            self.assertEqual(get_ticket_ping_role_ids(db, "help"), [111, 222])
+
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write("===\nТРАНСКРИПТ\nСервер\nДата\n===\n[12:00] Player (123456789012345678): Привет\n")
+            preview, truncated = format_transcript_inline(txt_path)
+            self.assertFalse(truncated)
+            self.assertIn("[12:00] Player: Привет", preview)
+        finally:
+            for p in (db_path, txt_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 if __name__ == "__main__":
     unittest.main()

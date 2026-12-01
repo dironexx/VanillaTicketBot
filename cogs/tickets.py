@@ -245,12 +245,20 @@ async def sync_spec_role_to_tickets(guild: Optional[discord.Guild], spec_role: O
         await asyncio.gather(*tasks)
 
 
-def get_ticket_ping_role_ids(db: DatabaseManager) -> list[int]:
-    """Роли, которые пингуются в тикетах.
+def get_ticket_ping_role_ids(db: DatabaseManager, topic_key: Optional[str] = None) -> list[int]:
+    """Роли, которые пингуются в тикетах (по категории или общие).
 
-    Приоритет: настройка в БД (ключ есть, может быть пустой) -> Config.TICKET_PING_ROLE_ID.
+    Приоритет: настройка конкретной темы в БД -> общая настройка в БД -> Config.TICKET_PING_ROLE_ID.
     Пустая строка в БД означает «не пинговать никого» (явно очищено командой).
     """
+    if topic_key:
+        try:
+            topic_saved = db.get_setting(f"ticket_ping_role_ids:{topic_key}")
+        except Exception:
+            topic_saved = None
+        if topic_saved is not None:
+            return [int(x) for x in str(topic_saved).split(",") if x.strip().isdigit()]
+
     try:
         saved = db.get_setting("ticket_ping_role_ids")
     except Exception:
@@ -338,6 +346,29 @@ async def save_transcript_to_file(channel: discord.TextChannel) -> str:
     return filename
 
 
+def format_transcript_inline(transcript_path: str, max_chars: int = 3400) -> tuple[str, bool]:
+    """Читает транскрипт и возвращает компактный текст переписки для отображения прямо в Embed без .txt."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return "", False
+    try:
+        with open(transcript_path, "r", encoding="utf-8") as f:
+            raw_lines = f.read().splitlines()
+    except OSError:
+        return "", False
+
+    # Пропускаем шапку из 5 строк (разделители и метаданные)
+    body_lines = [ln for ln in raw_lines[5:] if ln.strip()]
+    if not body_lines:
+        return "", False
+
+    # Убираем длинные Discord ID в скобках для читаемости: "Nick (1234567890):" -> "Nick:"
+    cleaned_lines = [re.sub(r"\s+\(\d{15,22}\):", ":", ln) for ln in body_lines]
+    full_text = "\n".join(cleaned_lines).replace("```", "'''")
+    if len(full_text) <= max_chars:
+        return full_text, False
+    return full_text[: max_chars - 40].rstrip() + "\n... (полная версия в .txt ниже)", True
+
+
 # --- КАРТОЧКА НАРУШИТЕЛЯ (SUSPECT SUMMARY ДЛЯ ПЕРСОНАЛА) ---
 def build_suspect_embed(bot: commands.Bot, db: DatabaseManager, suspect_nick: str) -> discord.Embed:
     summary = _db_call(db.get_suspect_summary, suspect_nick)
@@ -413,6 +444,20 @@ async def close_ticket_process(
             logger.error("Ошибка создания txt-транскрипта %s: %s", channel.name, e)
 
         file_exists = bool(saved_file and await asyncio.to_thread(os.path.exists, saved_file))
+        inline_text, is_truncated = (
+            await asyncio.to_thread(format_transcript_inline, saved_file)
+            if file_exists and saved_file
+            else ("", False)
+        )
+        transcript_embed = (
+            discord.Embed(
+                title=f"Переписка • #{channel.name}",
+                description=f"```text\n{inline_text}\n```",
+                color=Colors.DARK,
+            )
+            if inline_text
+            else None
+        )
 
         if user_id:
             try:
@@ -421,9 +466,9 @@ async def close_ticket_process(
                     guild_icon = channel.guild.icon.url if channel.guild and channel.guild.icon else None
                     closed_ts = int(time.time())
                     file_note = (
-                        "Текстовый лог переписки (`.txt`) прикреплён к этому сообщению."
-                        if file_exists and saved_file
-                        else "В этом обращении не было текстовых сообщений для архива."
+                        "Переписка приведена ниже."
+                        if inline_text
+                        else "В этом обращении не было текстовых сообщений."
                     )
                     embed = discord.Embed(
                         title=f"Обращение закрыто • #{channel.name}",
@@ -444,10 +489,11 @@ async def close_ticket_process(
                     embed.add_field(name="Закрыто", value=f"<t:{closed_ts}:f>", inline=True)
                     embed.add_field(name="Причина закрытия", value=f"```{reason}```", inline=False)
                     embed.set_footer(text="Vanilla Land • Если вопрос остался, создайте новое обращение.")
-                    if file_exists and saved_file:
-                        await user.send(embed=embed, file=discord.File(saved_file))
+                    embeds_to_send = [embed] + ([transcript_embed] if transcript_embed else [])
+                    if is_truncated and file_exists and saved_file:
+                        await user.send(embeds=embeds_to_send, file=discord.File(saved_file))
                     else:
-                        await user.send(embed=embed)
+                        await user.send(embeds=embeds_to_send)
             except (discord.Forbidden, discord.NotFound):
                 logger.info("Не удалось отправить транскрипт в ЛС пользователю %s (закрыты ЛС или покинул сервер).", user_id)
             except Exception as e:
@@ -479,10 +525,11 @@ async def close_ticket_process(
             embed_log.add_field(name="Причина", value=reason, inline=False)
             embed_log.set_footer(text="Vanilla Land • Архив тикетов")
             try:
-                if file_exists and saved_file:
-                    await log_ch.send(embed=embed_log, file=discord.File(saved_file))
+                log_embeds = [embed_log] + ([transcript_embed] if transcript_embed else [])
+                if is_truncated and file_exists and saved_file:
+                    await log_ch.send(embeds=log_embeds, file=discord.File(saved_file))
                 else:
-                    await log_ch.send(embed=embed_log)
+                    await log_ch.send(embeds=log_embeds)
             except Exception as log_err:
                 logger.warning("Не удалось отправить транскрипт в лог-канал: %s", log_err)
 
@@ -719,9 +766,9 @@ async def create_ticket_channel(
 
         mentions_list = [user.mention]
 
-        # Роли для пинга в тикете (настраиваются !ticket_ping_role; фолбэк — Config)
+        # Роли для пинга в тикете (по теме обращения; фолбэк — общие или Config)
         ping_roles: list[discord.Role] = []
-        for role_id in get_ticket_ping_role_ids(db):
+        for role_id in get_ticket_ping_role_ids(db, topic_key=topic_key):
             role = guild.get_role(role_id)
             if not role or role in ping_roles:
                 continue
@@ -810,7 +857,6 @@ async def create_ticket_channel(
         embed.set_author(name="Vanilla Land • Служба поддержки", icon_url=guild.icon.url if guild.icon else None)
         embed.set_thumbnail(url=user.display_avatar.url)
         embed.add_field(name="Номер", value=f"`#{ticket_num:03d}`", inline=True)
-        embed.add_field(name="Тема", value=topic_label, inline=True)
         embed.add_field(name="Автор", value=user.mention, inline=True)
         embed.set_footer(text="Vanilla Land • Поддержка | Управление: !add, !remove, !rename, !close")
 
@@ -1238,6 +1284,125 @@ class UserTicketsView(ui.View):
         else:
             embed.add_field(name="Канал", value=f"<#{t['dc_channel_id']}>", inline=True)
         return embed
+
+
+class TicketPingTopicSelect(ui.Select):
+    def __init__(self, parent_view: "TicketPingConfigView"):
+        options = [
+            discord.SelectOption(
+                label="Общие роли (по умолчанию)",
+                value="__default__",
+                description="Используются, если для категории не заданы свои роли",
+                default=(parent_view.selected_topic == "__default__"),
+            )
+        ]
+        for key, meta in TICKET_TOPICS.items():
+            options.append(
+                discord.SelectOption(
+                    label=meta["label"],
+                    value=key,
+                    description=meta["desc"][:100],
+                    emoji=meta.get("emoji"),
+                    default=(parent_view.selected_topic == key),
+                )
+            )
+        super().__init__(placeholder="Выберите категорию тикетов...", min_values=1, max_values=1, options=options, row=0)
+        self.parent_view = parent_view
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.parent_view.author_id:
+            return await _safe_send_interaction(interaction, "Это меню открыто другим администратором.", ephemeral=True)
+        self.parent_view.selected_topic = self.values[0]
+        self.parent_view.sync_options()
+        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+
+
+class TicketPingRoleSelect(ui.RoleSelect):
+    def __init__(self, parent_view: "TicketPingConfigView"):
+        super().__init__(
+            placeholder="Выберите роли для пинга в выбранной категории...",
+            min_values=0,
+            max_values=10,
+            row=1,
+        )
+        self.parent_view = parent_view
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.parent_view.author_id:
+            return await _safe_send_interaction(interaction, "Это меню открыто другим администратором.", ephemeral=True)
+
+        role_ids = [r.id for r in self.values]
+        setting_key = (
+            "ticket_ping_role_ids"
+            if self.parent_view.selected_topic == "__default__"
+            else f"ticket_ping_role_ids:{self.parent_view.selected_topic}"
+        )
+        await _async_db_call(self.parent_view.db.set_setting, setting_key, ",".join(str(i) for i in role_ids))
+        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+
+
+class TicketPingConfigView(ui.View):
+    def __init__(self, db: DatabaseManager, guild: discord.Guild, author_id: int):
+        super().__init__(timeout=180)
+        self.db = db
+        self.guild = guild
+        self.author_id = author_id
+        self.selected_topic = "__default__"
+        self.topic_select = TicketPingTopicSelect(self)
+        self.role_select = TicketPingRoleSelect(self)
+        self.add_item(self.topic_select)
+        self.add_item(self.role_select)
+
+    def sync_options(self) -> None:
+        for opt in self.topic_select.options:
+            opt.default = (opt.value == self.selected_topic)
+
+    def _format_roles(self, role_ids: list[int]) -> str:
+        if not role_ids:
+            return "Без пинга"
+        parts = []
+        for rid in role_ids:
+            r = self.guild.get_role(rid)
+            parts.append(r.mention if r else f"`{rid}`")
+        return ", ".join(parts)
+
+    def build_embed(self) -> discord.Embed:
+        selected_name = (
+            "Общие роли (по умолчанию)"
+            if self.selected_topic == "__default__"
+            else TICKET_TOPICS.get(self.selected_topic, {}).get("label", self.selected_topic)
+        )
+        lines = []
+        default_ids = get_ticket_ping_role_ids(self.db)
+        lines.append(f"• **По умолчанию:** {self._format_roles(default_ids)}")
+        for key, meta in TICKET_TOPICS.items():
+            custom_raw = self.db.get_setting(f"ticket_ping_role_ids:{key}")
+            if custom_raw is not None:
+                ids = [int(x) for x in str(custom_raw).split(",") if x.strip().isdigit()]
+                lines.append(f"• **{meta['label']}:** {self._format_roles(ids)}")
+            else:
+                lines.append(f"• **{meta['label']}:** *по умолчанию*")
+
+        return AG.embed(
+            title="Настройка пинга ролей по категориям тикетов",
+            description=(
+                f"Выбрано: **{selected_name}**\n\n"
+                + "\n".join(lines)
+                + "\n\nВыберите категорию и укажите роли в меню ниже."
+            ),
+            color=Colors.BLUE,
+            footer="Vanilla Land • Настройка тикетов",
+        )
+
+    @ui.button(label="Сбросить категорию", style=discord.ButtonStyle.secondary, row=2)
+    async def reset_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id:
+            return await _safe_send_interaction(interaction, "Это меню открыто другим администратором.", ephemeral=True)
+        if self.selected_topic == "__default__":
+            await _async_db_call(self.db.set_setting, "ticket_ping_role_ids", "")
+        else:
+            await _async_db_call(self.db.delete_setting, f"ticket_ping_role_ids:{self.selected_topic}")
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
 class TicketsCog(commands.Cog, name="Тикеты"):
@@ -1719,26 +1884,9 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                 ephemeral=True,
             )
 
-        # list / status
-        source = "база данных" if raw_saved is not None else "Config/.env"
-        if current_ids:
-            roles = [ctx.guild.get_role(i) for i in current_ids]
-            lines = [f"• {r.mention} (`{r.id}`)" if r else f"• `{i}` — роль не найдена" for r, i in zip(roles, current_ids, strict=False)]
-            value = "\n".join(lines)
-        else:
-            value = "*Роли пинга не настроены (тикеты создаются без пинга).*"
-        embed = AG.embed(
-            title="Роли пинга в тикетах",
-            description=(
-                f"{value}\n\n"
-                f"Источник: `{source}`\n\n"
-                "`!ticket_ping_role add @роль` — добавить\n"
-                "`!ticket_ping_role remove @роль` — убрать\n"
-                "`!ticket_ping_role clear` — очистить всё"
-            ),
-            color=Colors.BLUE,
-        )
-        await ctx.send(embed=embed, ephemeral=True)
+        # list / menu
+        view = TicketPingConfigView(self.db, ctx.guild, ctx.author.id)
+        await ctx.send(embed=view.build_embed(), view=view, ephemeral=True)
 
     @commands.hybrid_command(
         name="suspect",

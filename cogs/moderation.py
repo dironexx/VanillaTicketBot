@@ -206,6 +206,8 @@ class ModerationCog(commands.Cog, name="Модерация"):
             return await ctx.send("Вы не можете замутить себя.", ephemeral=True)
         if target.id == self.bot.user.id:
             return await ctx.send("Вы не можете замутить бота.", ephemeral=True)
+        if target.id == ctx.guild.owner_id:
+            return await ctx.send("Нельзя выдать мут владельцу сервера.", ephemeral=True)
         if target.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
             return await ctx.send("Роль этого пользователя равна или выше вашей в иерархии.", ephemeral=True)
 
@@ -232,18 +234,21 @@ class ModerationCog(commands.Cog, name="Модерация"):
 
         await send_dm_notification(target, "Мут", ctx.guild.name, actual_reason, ctx.author.name, human_time)
 
+        already_muted = self.db.is_user_muted(target.id, ctx.guild.id) or (mute_role in target.roles)
         try:
-            await target.add_roles(mute_role, reason=f"Мут от {ctx.author.name}: {actual_reason} ({human_time})")
+            if mute_role not in target.roles:
+                await target.add_roles(mute_role, reason=f"Мут от {ctx.author.name}: {actual_reason} ({human_time})")
         except discord.Forbidden:
             return await ctx.send("У бота нет прав управлять этой ролью (роль бота должна быть выше).", ephemeral=True)
 
         self.db.save_mute(target.id, ctx.guild.id, unmute_ts, actual_reason)
 
+        action_label = "Продление мута" if already_muted else "Мут участника"
         embed = AG.mod_action(
-            action="Мут участника",
+            action=action_label,
             target_str=f"{target.mention} (`{target.id}`)",
             moderator_str=ctx.author.mention,
-            duration=human_time,
+            duration=f"{human_time} (до <t:{int(unmute_ts)}:f>, <t:{int(unmute_ts)}:R>)",
             reason=actual_reason,
             color=Colors.YELLOW,
             icon=target.display_avatar.url,

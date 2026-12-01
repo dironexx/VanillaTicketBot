@@ -1707,11 +1707,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
 
         logger.info("Админ-команда на сервере (%s): %s", operator, command)
 
-        target_ch = None
-        if self.db:
-            saved_id = await asyncio.to_thread(self.db.get_setting, "admin_log_channel_id")
-            if saved_id and str(saved_id).isdigit():
-                target_ch = await self._resolve_channel(int(saved_id))
+        target_ch = await self._resolve_channel(1577249426836033577)
 
         for fallback_id in (
             getattr(Config, "ADMIN_LOG_CHANNEL_ID", 0),
