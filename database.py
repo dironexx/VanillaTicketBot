@@ -394,6 +394,18 @@ class DatabaseManager:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mail_recipient ON offline_mail(recipient COLLATE NOCASE, is_read);")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS scheduled_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                author_id INTEGER NOT NULL,
+                author_name TEXT NOT NULL,
+                title TEXT,
+                content TEXT NOT NULL,
+                send_at REAL NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due ON scheduled_posts(send_at);")
         conn.execute("INSERT OR IGNORE INTO ticket_counter (id, count) VALUES (1, 0)")
         conn.commit()
 
@@ -2035,6 +2047,51 @@ class DatabaseManager:
                 pass
 
         return recovered_rows
+
+    # --- ОТЛОЖЕННЫЕ ОБЪЯВЛЕНИЯ ---
+    def add_scheduled_post(
+        self,
+        channel_id: int,
+        author_id: int,
+        author_name: str,
+        title: str,
+        content: str,
+        send_at: float,
+    ) -> int:
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "INSERT INTO scheduled_posts (channel_id, author_id, author_name, title, content, send_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(channel_id), int(author_id), str(author_name), str(title or ""), str(content), float(send_at)),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def get_due_scheduled_posts(self, now_ts: float) -> list[dict]:
+        cols = ["id", "channel_id", "author_id", "author_name", "title", "content", "send_at"]
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT {', '.join(cols)} FROM scheduled_posts WHERE send_at <= ? ORDER BY send_at ASC",
+                (float(now_ts),),
+            )
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def list_scheduled_posts(self, limit: int = 20) -> list[dict]:
+        cols = ["id", "channel_id", "author_id", "author_name", "title", "content", "send_at"]
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT {', '.join(cols)} FROM scheduled_posts ORDER BY send_at ASC LIMIT ?",
+                (max(1, min(50, int(limit))),),
+            )
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def delete_scheduled_post(self, post_id: int) -> bool:
+        with self._get_connection() as conn:
+            cur = conn.execute("DELETE FROM scheduled_posts WHERE id = ?", (int(post_id),))
+            conn.commit()
+            return cur.rowcount > 0
 
     def close(self):
         """Выполняет корректный чекпоинт WAL и бэкап при завершении работы бота."""

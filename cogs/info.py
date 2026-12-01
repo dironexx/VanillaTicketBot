@@ -1,13 +1,58 @@
+import asyncio
 import math
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from config import Config
-from design import AG, DonateLinkView, RulesLinkView
+from database import MSK, get_msk_now
+from design import AG, Colors, DonateLinkView, RulesLinkView
+
+SCHEDULED_POST_CHANNEL_ID = 1472600303051210937
+
+
+def parse_schedule_time(raw: str) -> Optional[float]:
+    """Парсит время отправки поста: '30m', '2h', '1d', '18:30', '01.12.2026 18:30', '2026-12-01 18:30' (по МСК)."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    m_rel = re.fullmatch(r"(\d+)\s*([mмhчdд])", text.lower())
+    if m_rel:
+        val = int(m_rel.group(1))
+        unit = m_rel.group(2)
+        if val <= 0:
+            return None
+        mult = 60 if unit in ("m", "м") else (3600 if unit in ("h", "ч") else 86400)
+        return time.time() + val * mult
+
+    now_msk = get_msk_now()
+    m_hhmm = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if m_hhmm:
+        hh, mm = int(m_hhmm.group(1)), int(m_hhmm.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
+        dt = now_msk.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if dt <= now_msk:
+            dt += timedelta(days=1)
+        return dt.timestamp()
+
+    for fmt in ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m %H:%M"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+            if fmt == "%d.%m %H:%M":
+                parsed = parsed.replace(year=now_msk.year)
+            dt = parsed.replace(tzinfo=MSK)
+            return dt.timestamp()
+        except ValueError:
+            continue
+
+    return None
 
 
 def format_uptime(start_time: float) -> str:
@@ -276,7 +321,10 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `!endersee <ник>` — Просмотр эндер-сундука\n"
             "• `!chunks` — Диагностика нагрузки чанков и мобов\n"
             "• `!automod [on/off]` — Переключение фильтра ссылок и рекламы\n"
-            "• `!online` — Онлайн, TPS и список игроков (состояние моста)"
+            "• `!online` — Онлайн, TPS и список игроков (состояние моста)\n"
+            "• `!mban` / `!mbanip` / `!munban` / `!munbanip` — Бан и разбан на сервере MC\n"
+            "• `!mmute` / `!mmuteip` / `!munmute` / `!munmuteip` — Мут и размут на сервере MC\n"
+            "• `!пост <время> <текст>` / `!посты` / `!отменить_пост <id>` — Отложенные объявления"
         ),
         inline=False,
     )
@@ -441,6 +489,160 @@ SERVER_RULES: list[dict[str, str]] = [
 class InfoCog(commands.Cog, name="Информация"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def cog_load(self):
+        if not self.scheduled_posts_loop.is_running():
+            self.scheduled_posts_loop.start()
+
+    def cog_unload(self):
+        if self.scheduled_posts_loop.is_running():
+            self.scheduled_posts_loop.cancel()
+
+    @tasks.loop(seconds=20)
+    async def scheduled_posts_loop(self):
+        db = getattr(self.bot, "db", None)
+        if not db:
+            return
+        try:
+            due = await asyncio.to_thread(db.get_due_scheduled_posts, time.time())
+        except Exception:
+            return
+
+        for post in due:
+            post_id = post["id"]
+            ch_id = int(post.get("channel_id") or SCHEDULED_POST_CHANNEL_ID)
+            ch = self.bot.get_channel(ch_id)
+            if not ch:
+                try:
+                    ch = await self.bot.fetch_channel(ch_id)
+                except Exception:
+                    ch = None
+            if ch and hasattr(ch, "send"):
+                title = (post.get("title") or "").strip()
+                content = (post.get("content") or "").strip()
+                embed = discord.Embed(
+                    title=title or None,
+                    description=content,
+                    color=Colors.INDIGO,
+                    timestamp=datetime.now(timezone.utc),
+                )
+                embed.set_footer(text=f"Vanilla Land • Объявление ({post.get('author_name', 'Администрация')})")
+                try:
+                    await ch.send(embed=embed)
+                except Exception:
+                    pass
+            try:
+                await asyncio.to_thread(db.delete_scheduled_post, post_id)
+            except Exception:
+                pass
+
+    @scheduled_posts_loop.before_loop
+    async def _before_scheduled_posts(self):
+        await self.bot.wait_until_ready()
+
+    @commands.hybrid_command(
+        name="post_schedule",
+        aliases=["отложить_пост", "автопост", "пост"],
+        description="Запланировать объявление в новостной канал по времени",
+    )
+    @app_commands.describe(
+        when="Когда отправить: 30m, 2h, 1d, 18:30 (МСК) или 01.12.2026_18:30",
+        text="Текст объявления (можно Заголовок | Текст)",
+    )
+    async def post_schedule_cmd(self, ctx: commands.Context, when: str, *, text: str):
+        if not is_mod_or_admin_check(ctx):
+            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+
+        db = getattr(self.bot, "db", None)
+        if not db:
+            return await ctx.send("База данных недоступна.", ephemeral=True)
+
+        when_clean = when.replace("_", " ").strip()
+        send_ts = parse_schedule_time(when_clean)
+        if send_ts is None or send_ts <= time.time() + 5:
+            return await ctx.send(
+                "Некорректное время или время уже прошло.\n"
+                "Примеры: `!пост 30m Текст`, `!пост 2h Текст`, `!пост 18:30 Заголовок | Текст`, `!пост 02.12.2026_18:00 Текст` (МСК).",
+                ephemeral=True,
+            )
+
+        raw_text = text.strip()
+        if "|" in raw_text:
+            title_part, body_part = raw_text.split("|", 1)
+            title = title_part.strip()[:250]
+            content = body_part.strip()[:3900]
+        else:
+            title = ""
+            content = raw_text[:3900]
+
+        if not content:
+            return await ctx.send("Укажите текст объявления.", ephemeral=True)
+
+        post_id = await asyncio.to_thread(
+            db.add_scheduled_post,
+            SCHEDULED_POST_CHANNEL_ID,
+            ctx.author.id,
+            ctx.author.name,
+            title,
+            content,
+            send_ts,
+        )
+        ts_int = int(send_ts)
+        embed = AG.embed(
+            title=f"Объявление #{post_id} запланировано",
+            description=(
+                f"• **Канал:** <#{SCHEDULED_POST_CHANNEL_ID}>\n"
+                f"• **Отправка:** <t:{ts_int}:f> (<t:{ts_int}:R>)\n"
+                + (f"• **Заголовок:** {title}\n" if title else "")
+                + f"• **Текст:** {content[:300]}{'...' if len(content) > 300 else ''}"
+            ),
+            color=Colors.GREEN,
+        )
+        await ctx.send(embed=embed, ephemeral=True)
+
+    @commands.hybrid_command(
+        name="post_list",
+        aliases=["посты", "запланированные_посты"],
+        description="Список запланированных объявлений",
+    )
+    async def post_list_cmd(self, ctx: commands.Context):
+        if not is_mod_or_admin_check(ctx):
+            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+        db = getattr(self.bot, "db", None)
+        if not db:
+            return await ctx.send("База данных недоступна.", ephemeral=True)
+        rows = await asyncio.to_thread(db.list_scheduled_posts, 20)
+        if not rows:
+            return await ctx.send("Запланированных объявлений нет.", ephemeral=True)
+        lines = []
+        for r in rows:
+            ts_int = int(r["send_at"])
+            preview = (r.get("title") or r.get("content") or "").replace("\n", " ")[:60]
+            lines.append(f"**#{r['id']}** — <t:{ts_int}:f> (<t:{ts_int}:R>) • {preview}")
+        embed = AG.embed(
+            title="Запланированные объявления",
+            description="\n".join(lines),
+            color=Colors.BLUE,
+            footer="Отменить: !отменить_пост <id>",
+        )
+        await ctx.send(embed=embed, ephemeral=True)
+
+    @commands.hybrid_command(
+        name="post_cancel",
+        aliases=["отменить_пост"],
+        description="Отменить запланированное объявление по ID",
+    )
+    @app_commands.describe(post_id="ID запланированного поста")
+    async def post_cancel_cmd(self, ctx: commands.Context, post_id: int):
+        if not is_mod_or_admin_check(ctx):
+            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+        db = getattr(self.bot, "db", None)
+        if not db:
+            return await ctx.send("База данных недоступна.", ephemeral=True)
+        ok = await asyncio.to_thread(db.delete_scheduled_post, post_id)
+        if ok:
+            return await ctx.send(f"Объявление `#{post_id}` отменено.", ephemeral=True)
+        return await ctx.send(f"Объявление `#{post_id}` не найдено.", ephemeral=True)
 
     # --- IP ---
     @commands.hybrid_command(

@@ -445,6 +445,35 @@ class BridgeLogicTests(unittest.TestCase):
                 if os.path.exists(p):
                     os.remove(p)
 
+    def test_scheduled_posts_and_time_parser(self):
+        import tempfile
+        import os
+        import time
+        from database import DatabaseManager
+        from cogs.info import parse_schedule_time
+
+        ts_rel = parse_schedule_time("30m")
+        self.assertIsNotNone(ts_rel)
+        self.assertGreater(ts_rel, time.time() + 1700)
+
+        ts_hhmm = parse_schedule_time("23:59")
+        self.assertIsNotNone(ts_hhmm)
+        self.assertIsNone(parse_schedule_time("invalid_time"))
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            db = DatabaseManager(db_path)
+            pid = db.add_scheduled_post(1472600303051210937, 1, "Admin", "Вайп", "Скоро открытие", time.time() - 5)
+            due = db.get_due_scheduled_posts(time.time())
+            self.assertEqual(len(due), 1)
+            self.assertEqual(due[0]["id"], pid)
+            self.assertTrue(db.delete_scheduled_post(pid))
+            self.assertEqual(db.list_scheduled_posts(), [])
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1390,8 +1390,16 @@ implements CommandExecutor {
                         || lowerCmd.startsWith("kick ")
                         || lowerCmd.startsWith("kickall ")
                         || lowerCmd.startsWith("ban ")
+                        || lowerCmd.startsWith("banip ")
                         || lowerCmd.startsWith("ban-ip ")
-                        || lowerCmd.startsWith("pardon ");
+                        || lowerCmd.startsWith("unban ")
+                        || lowerCmd.startsWith("unbanip ")
+                        || lowerCmd.startsWith("pardon ")
+                        || lowerCmd.startsWith("pardon-ip ")
+                        || lowerCmd.startsWith("mute ")
+                        || lowerCmd.startsWith("muteip ")
+                        || lowerCmd.startsWith("unmute ")
+                        || lowerCmd.startsWith("unmuteip ");
                 if (allowed) {
                     this.getLogger().info("[Мост] Выполнение разрешённой команды: " + cmdToRun);
                     UniversalScheduler.runGlobal(this, () -> Bukkit.dispatchCommand((CommandSender)Bukkit.getConsoleSender(), (String)cmdToRun));

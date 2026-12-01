@@ -323,7 +323,11 @@ class VanillaSupportBot(commands.Bot):
             sig = ctx.command.signature if ctx.command else ""
             usage = f"!{cmd_name} {sig}".strip()
             desc = (ctx.command.description or "").strip() if ctx.command else ""
-            hint_lines = [f"Неверные аргументы команды (`{error}`).", f"Использование: `{usage}`"]
+            if isinstance(error, commands.MissingRequiredArgument):
+                err_text = f"Не указан обязательный параметр: `{error.param.name}`."
+            else:
+                err_text = "Некорректный формат аргумента команды."
+            hint_lines = [err_text, f"Использование: `{usage}`"]
             if desc:
                 hint_lines.append(f"Описание: {desc}")
             hint_lines.append("Подробности: `/help`")
