@@ -3163,6 +3163,11 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 "Не настроен Pterodactyl API. Укажите `PTERODACTYL_URL`, `PTERODACTYL_API_KEY` "
                 "и `PTERODACTYL_PROXY_SERVER_ID` в `.env`."
             )
+        if ptero_key.startswith("ptla_"):
+            return False, (
+                "Указан Application-ключ (`ptla_...`). Для отправки команд и `/nodes` "
+                "нужен Client API ключ (`ptlc_...` из Account -> API Credentials)."
+            )
 
         endpoint = f"{ptero_url}/api/client/servers/{server_id}/command"
         headers = {
@@ -3178,6 +3183,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                         return True, ""
                     body = (await resp.text())[:200]
                     logger.warning("Pterodactyl API вернул статус %s: %s", resp.status, body)
+                    if resp.status == 403:
+                        return False, "Нет прав на отправку команд в консоль (HTTP 403). Нужен Client-ключ (`ptlc_`) с доступом к консоли."
                     return False, f"Ошибка Pterodactyl API (HTTP {resp.status}). Проверьте ключ и ID сервера."
         except Exception as exc:
             logger.error("Ошибка запроса к Pterodactyl API: %s", exc)
@@ -3273,6 +3280,11 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not ptero_url or not ptero_key:
             return await ctx.send(
                 "Не настроен Pterodactyl API. Укажите `PTERODACTYL_URL` и `PTERODACTYL_API_KEY` в `.env`.",
+                ephemeral=True,
+            )
+        if ptero_key.startswith("ptla_"):
+            return await ctx.send(
+                "Указан Application-ключ (`ptla_...`). Для `/nodes` нужен Client API ключ (`ptlc_...` из Account -> API Credentials).",
                 ephemeral=True,
             )
 
