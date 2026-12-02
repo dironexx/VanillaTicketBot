@@ -129,13 +129,35 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         self._spam_wave: dict[str, deque[tuple[float, int]]] = {}
         self._last_raid_alert_ts: float = 0.0
 
+    def _pop_cached_message(self, msg_id: int) -> Optional[dict]:
+        removed = self._msg_cache.pop(msg_id, None)
+        if removed:
+            self._msg_cache_bytes = max(0, self._msg_cache_bytes - int(removed.get("bytes_size", 0)))
+        return removed
+
     def _evict_oldest_cached_message(self) -> None:
         if not self._msg_order:
             return
         oldest_id = self._msg_order.popleft()
-        removed = self._msg_cache.pop(oldest_id, None)
-        if removed:
-            self._msg_cache_bytes = max(0, self._msg_cache_bytes - int(removed.get("bytes_size", 0)))
+        self._pop_cached_message(oldest_id)
+
+    async def _resolve_message_deleter(self, guild: discord.Guild, author_id: int, channel_id: int) -> str:
+        """Определяет по Audit Log, удалил сообщение модератор/админ или сам автор."""
+        try:
+            me = guild.me
+            if me and me.guild_permissions.view_audit_log:
+                now_utc = datetime.now(timezone.utc)
+                async for entry in guild.audit_logs(limit=4, action=discord.AuditLogAction.message_delete):
+                    if (now_utc - entry.created_at).total_seconds() > 6.0:
+                        break
+                    target_id = getattr(entry.target, "id", None)
+                    extra_ch_id = getattr(getattr(entry.extra, "channel", None), "id", None)
+                    if target_id == author_id and (extra_ch_id is None or extra_ch_id == channel_id):
+                        if entry.user:
+                            return f"{entry.user.mention} (`{entry.user.id}`)"
+        except Exception:
+            pass
+        return "Сам автор"
 
     async def _cache_message(self, message: discord.Message) -> None:
         """Кэширует текст и медиа последних 800 сообщений в пределах общего лимита 32 МБ."""
@@ -443,28 +465,31 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         if message.clean_content:
             raw_content = message.clean_content
         elif message.attachments:
-            raw_content = "*[Без текста]*"
+            raw_content = "[Без текста]"
         else:
-            raw_content = "*[Содержимое недоступно]*"
+            raw_content = "[Содержимое недоступно]"
         content = raw_content[:1000] + "..." if len(raw_content) > 1000 else raw_content
+
+        deleter = await self._resolve_message_deleter(message.guild, message.author.id, message.channel.id)
 
         embed = AG.embed(
             title="Сообщение удалено",
             description=(
                 f"• **Автор:** {message.author.mention} (`{message.author.id}`)\n"
+                f"• **Удалил:** {deleter}\n"
                 f"• **Канал:** {message.channel.mention}\n\n"
-                f"**Текст сообщения:**\n{content}"
+                f"{content}"
             ),
             color=Colors.RED,
             footer=f"Vanilla Land • ID: {message.id}",
         )
 
         image_files: list[discord.File] = []
+        extra_embeds: list[discord.Embed] = []
         other_links: list[str] = []
-        first_image_set = False
         image_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
-        cached_entry = self._msg_cache.pop(message.id, None)
+        cached_entry = self._pop_cached_message(message.id)
         cached_atts = (cached_entry or {}).get("attachments", [])
 
         for idx, att in enumerate(message.attachments):
@@ -489,15 +514,16 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
                     clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", att.filename or f"image_{idx}.png")
                     safe_name = f"{idx}_{clean_name}"
                     image_files.append(discord.File(io.BytesIO(img_bytes), filename=safe_name))
-                    if not first_image_set:
+                    if len(image_files) == 1:
                         embed.set_image(url=f"attachment://{safe_name}")
-                        first_image_set = True
+                    else:
+                        extra_emb = discord.Embed(color=Colors.RED)
+                        extra_emb.set_image(url=f"attachment://{safe_name}")
+                        extra_embeds.append(extra_emb)
                     continue
 
-                # Если Discord уже удалил файл из CDN, пробуем показать по proxy_url / url
-                if not first_image_set:
+                if not embed.image:
                     embed.set_image(url=att.proxy_url or att.url)
-                    first_image_set = True
                 other_links.append(f"• [{att.filename}]({att.url})")
             else:
                 other_links.append(f"• [{att.filename}]({att.url})")
@@ -509,10 +535,11 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
             embed.add_field(name="Вложения", value=links_val, inline=False)
 
         try:
+            embeds_to_send = [embed, *extra_embeds]
             if image_files:
-                await log_ch.send(embed=embed, files=image_files)
+                await log_ch.send(embeds=embeds_to_send, files=image_files)
             else:
-                await log_ch.send(embed=embed)
+                await log_ch.send(embeds=embeds_to_send)
         except Exception as send_err:
             logger.debug("Не удалось отправить лог удаления сообщения %s: %s", message.id, send_err)
 
@@ -520,38 +547,45 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         log_ch = self.get_log_channel(guild)
         if not log_ch or log_ch.id == channel_id:
             return
-        raw_content = cached.get("content") or ("*[Без текста]*" if cached.get("attachments") else "*[Содержимое недоступно]*")
+        raw_content = cached.get("content") or ("[Без текста]" if cached.get("attachments") else "[Содержимое недоступно]")
         content = raw_content[:1000] + "..." if len(raw_content) > 1000 else raw_content
+        author_id = int(cached.get("author_id") or 0)
+        deleter = await self._resolve_message_deleter(guild, author_id, channel_id) if author_id else "Неизвестно"
         embed = AG.embed(
             title="Сообщение удалено",
             description=(
                 f"• **Автор:** {cached.get('author_mention', 'Неизвестен')} (`{cached.get('author_id', '?')}`)\n"
+                f"• **Удалил:** {deleter}\n"
                 f"• **Канал:** <#{channel_id}>\n\n"
-                f"**Текст сообщения:**\n{content}"
+                f"{content}"
             ),
             color=Colors.RED,
             footer=f"Vanilla Land • ID: {msg_id}",
         )
         image_files: list[discord.File] = []
+        extra_embeds: list[discord.Embed] = []
         other_links: list[str] = []
-        first_image_set = False
         for idx, att in enumerate(cached.get("attachments", [])):
             if att.get("is_image") and att.get("bytes") and len(image_files) < 4:
                 clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", att.get("filename") or f"image_{idx}.png")
                 safe_name = f"{idx}_{clean_name}"
                 image_files.append(discord.File(io.BytesIO(att["bytes"]), filename=safe_name))
-                if not first_image_set:
+                if len(image_files) == 1:
                     embed.set_image(url=f"attachment://{safe_name}")
-                    first_image_set = True
+                else:
+                    extra_emb = discord.Embed(color=Colors.RED)
+                    extra_emb.set_image(url=f"attachment://{safe_name}")
+                    extra_embeds.append(extra_emb)
             else:
                 other_links.append(f"• [{att.get('filename', 'file')}]({att.get('url', '')})")
         if other_links:
             embed.add_field(name="Вложения", value="\n".join(other_links)[:1020], inline=False)
         try:
+            embeds_to_send = [embed, *extra_embeds]
             if image_files:
-                await log_ch.send(embed=embed, files=image_files)
+                await log_ch.send(embeds=embeds_to_send, files=image_files)
             else:
-                await log_ch.send(embed=embed)
+                await log_ch.send(embeds=embeds_to_send)
         except Exception as err:
             logger.debug("Ошибка отправки raw-лога удаления %s: %s", msg_id, err)
 
@@ -559,7 +593,7 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
         if payload.cached_message is not None or not payload.guild_id:
             return
-        cached = self._msg_cache.pop(payload.message_id, None)
+        cached = self._pop_cached_message(payload.message_id)
         if not cached:
             return
         guild = self.bot.get_guild(payload.guild_id)
@@ -577,7 +611,7 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         for mid in payload.message_ids:
             if mid in cached_ids:
                 continue
-            cached = self._msg_cache.pop(mid, None)
+            cached = self._pop_cached_message(mid)
             if cached:
                 await self._send_cached_delete_log(guild, payload.channel_id, mid, cached)
 
