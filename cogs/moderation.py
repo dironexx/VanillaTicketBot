@@ -850,7 +850,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
         for mute_role in get_all_mute_roles(guild, self.db):
             await sync_mute_role_channel(channel, mute_role, self.db)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="sync_mute_role",
         aliases=["синхронизировать_мут", "sync_mute"],
         description="Настроить запреты для роли мута (чаты, ветки, форумы, смена ника)",

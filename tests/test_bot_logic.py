@@ -539,6 +539,18 @@ class BridgeLogicTests(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
+    def test_global_slash_command_limit_under_100(self):
+        import os
+        import re
+        count = 0
+        pat = re.compile(r"@(?:commands\.hybrid_command|app_commands\.command)\b")
+        cogs_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cogs")
+        for fn in os.listdir(cogs_dir):
+            if fn.endswith(".py"):
+                with open(os.path.join(cogs_dir, fn), "r", encoding="utf-8") as f:
+                    count += len(pat.findall(f.read()))
+        self.assertLessEqual(count, 98, f"Too many global slash commands ({count} > 98)")
+
 
 if __name__ == "__main__":
     unittest.main()

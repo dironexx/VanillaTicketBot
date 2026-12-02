@@ -3226,43 +3226,35 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         )
         await ctx.send(embed=embed)
 
-    @commands.hybrid_command(name="mban", description="Забанить игрока на сервере Minecraft")
-    @app_commands.describe(target="Никнейм игрока", reason="Срок или причина (не обязательно)")
+    @commands.command(name="mban", description="Забанить игрока на сервере Minecraft")
     async def mban_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "ban", "Minecraft • Бан игрока", target, reason)
 
-    @commands.hybrid_command(name="mbanip", description="Забанить игрока/IP по IP-адресу на сервере Minecraft")
-    @app_commands.describe(target="Никнейм или IP-адрес", reason="Срок или причина (не обязательно)")
+    @commands.command(name="mbanip", description="Забанить игрока/IP по IP-адресу на сервере Minecraft")
     async def mbanip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "banip", "Minecraft • Бан по IP", target, reason)
 
-    @commands.hybrid_command(name="munban", description="Разбанить игрока на сервере Minecraft")
-    @app_commands.describe(target="Никнейм игрока", reason="Причина (не обязательно)")
+    @commands.command(name="munban", description="Разбанить игрока на сервере Minecraft")
     async def munban_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "unban", "Minecraft • Разбан игрока", target, reason)
 
-    @commands.hybrid_command(name="munbanip", description="Снять бан по IP на сервере Minecraft")
-    @app_commands.describe(target="Никнейм или IP-адрес", reason="Причина (не обязательно)")
+    @commands.command(name="munbanip", description="Снять бан по IP на сервере Minecraft")
     async def munbanip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "unbanip", "Minecraft • Разбан по IP", target, reason)
 
-    @commands.hybrid_command(name="mmute", description="Замутить игрока на сервере Minecraft")
-    @app_commands.describe(target="Никнейм игрока", reason="Срок и/или причина (не обязательно)")
+    @commands.command(name="mmute", description="Замутить игрока на сервере Minecraft")
     async def mmute_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "mute", "Minecraft • Мут игрока", target, reason)
 
-    @commands.hybrid_command(name="mmuteip", description="Замутить игрока/IP по IP-адресу на сервере Minecraft")
-    @app_commands.describe(target="Никнейм или IP-адрес", reason="Срок и/или причина (не обязательно)")
+    @commands.command(name="mmuteip", description="Замутить игрока/IP по IP-адресу на сервере Minecraft")
     async def mmuteip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "muteip", "Minecraft • Мут по IP", target, reason)
 
-    @commands.hybrid_command(name="munmute", description="Размутить игрока на сервере Minecraft")
-    @app_commands.describe(target="Никнейм игрока", reason="Причина (не обязательно)")
+    @commands.command(name="munmute", description="Размутить игрока на сервере Minecraft")
     async def munmute_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "unmute", "Minecraft • Размут игрока", target, reason)
 
-    @commands.hybrid_command(name="munmuteip", description="Снять мут по IP на сервере Minecraft")
-    @app_commands.describe(target="Никнейм или IP-адрес", reason="Причина (не обязательно)")
+    @commands.command(name="munmuteip", description="Снять мут по IP на сервере Minecraft")
     async def munmuteip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "unmuteip", "Minecraft • Размут по IP", target, reason)
 

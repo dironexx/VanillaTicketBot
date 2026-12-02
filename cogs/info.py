@@ -602,7 +602,7 @@ class InfoCog(commands.Cog, name="Информация"):
         )
         await ctx.send(embed=embed, ephemeral=True)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="post_list",
         aliases=["посты", "запланированные_посты"],
         description="Список запланированных объявлений",
@@ -629,12 +629,11 @@ class InfoCog(commands.Cog, name="Информация"):
         )
         await ctx.send(embed=embed, ephemeral=True)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="post_cancel",
         aliases=["отменить_пост"],
         description="Отменить запланированное объявление по ID",
     )
-    @app_commands.describe(post_id="ID запланированного поста")
     async def post_cancel_cmd(self, ctx: commands.Context, post_id: int):
         if not is_mod_or_admin_check(ctx):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
