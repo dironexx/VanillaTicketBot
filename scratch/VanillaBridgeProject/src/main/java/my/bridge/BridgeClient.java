@@ -34,7 +34,7 @@ public class BridgeClient implements WebSocket.Listener {
     private final AtomicBoolean isConnected = new AtomicBoolean(false);
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
     private final AtomicInteger candidateIndex = new AtomicInteger(0);
-    private final StringBuilder messageBuffer = new StringBuilder();
+    private StringBuilder messageBuffer = new StringBuilder(1024);
     private UniversalScheduler.TaskHandle reconnectTask = null;
     private UniversalScheduler.TaskHandle heartbeatTask = null;
     private final Queue<String> sendQueue = new ConcurrentLinkedQueue<>();
@@ -405,7 +405,11 @@ public class BridgeClient implements WebSocket.Listener {
         this.messageBuffer.append(data);
         if (last) {
             String fullMessage = this.messageBuffer.toString();
-            this.messageBuffer.setLength(0);
+            if (this.messageBuffer.capacity() > 65536) {
+                this.messageBuffer = new StringBuilder(1024);
+            } else {
+                this.messageBuffer.setLength(0);
+            }
             UniversalScheduler.runGlobal(this.plugin, () -> {
                 try {
                     this.plugin.handleIncomingMessage(fullMessage);

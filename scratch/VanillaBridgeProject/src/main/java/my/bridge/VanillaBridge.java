@@ -200,7 +200,7 @@ implements CommandExecutor {
 
     public void cachePlayerSkin(String playerName, String skinHash) {
         if (playerName != null && skinHash != null && !skinHash.isEmpty()) {
-            if (this.skinCache.size() > 1000) {
+            if (this.skinCache.size() > 500) {
                 this.skinCache.clear();
             }
             this.skinCache.put(playerName.toLowerCase(Locale.ROOT), skinHash);
@@ -635,7 +635,7 @@ implements CommandExecutor {
             catch (Throwable throwable) {
                 this.getLogger().warning("[VanillaBridge] Ошибка обновления кэша топа: " + throwable.getMessage());
             }
-        }, 60L, 3000L);
+        }, 300L, 12000L);
         this.getLogger().info("VanillaBridge 1.4 успешно включен!");
     }
 
@@ -1068,15 +1068,10 @@ implements CommandExecutor {
                     UniversalScheduler.runAsync(this, () -> {
                         try {
                             OfflinePlayer op = Bukkit.getOfflinePlayerIfCached((String)target);
-                            if (op == null) {
-                                for (OfflinePlayer o : Bukkit.getOfflinePlayers()) {
-                                    if (o.getName() == null || !o.getName().equalsIgnoreCase(target)) continue;
-                                    op = o;
-                                    break;
-                                }
-                            }
-                            if (op == null) {
-                                op = Bukkit.getOfflinePlayer((String)target);
+                            if (op == null || !op.hasPlayedBefore()) {
+                                String notFoundResp = String.format("{\"type\":\"player_stats\",\"query_id\":\"%s\",\"found\":false,\"online\":false,\"player\":\"%s\"}", VanillaBridge.escapeJson(queryId), VanillaBridge.escapeJson(target));
+                                this.bridgeClient.send(notFoundResp);
+                                return;
                             }
                             String actualName = op.getName() != null && !op.getName().isEmpty() ? op.getName() : target;
                             String uuid = op.getUniqueId().toString();
@@ -1851,12 +1846,26 @@ implements CommandExecutor {
                     this.skin = skin;
                 }
             }
-            ArrayList<StatEntry> playtimeList = new ArrayList<StatEntry>();
-            ArrayList<StatEntry> diamondList = new ArrayList<StatEntry>();
-            ArrayList<StatEntry> debrisList = new ArrayList<StatEntry>();
-            ArrayList<StatEntry> killList = new ArrayList<StatEntry>();
-            ArrayList<StatEntry> deathList = new ArrayList<StatEntry>();
+            ArrayList<StatEntry> playtimeList = new ArrayList<StatEntry>(11);
+            ArrayList<StatEntry> diamondList = new ArrayList<StatEntry>(11);
+            ArrayList<StatEntry> debrisList = new ArrayList<StatEntry>(11);
+            ArrayList<StatEntry> killList = new ArrayList<StatEntry>(11);
+            ArrayList<StatEntry> deathList = new ArrayList<StatEntry>(11);
+            java.util.function.BiConsumer<ArrayList<StatEntry>, StatEntry> insertTop10 = (list, entry) -> {
+                if (list.size() == 10 && entry.value <= list.get(9).value) {
+                    return;
+                }
+                int pos = list.size();
+                while (pos > 0 && list.get(pos - 1).value < entry.value) {
+                    pos--;
+                }
+                list.add(pos, entry);
+                if (list.size() > 10) {
+                    list.remove(10);
+                }
+            };
             for (OfflinePlayer op : Bukkit.getOfflinePlayers()) {
+                if (!op.hasPlayedBefore()) continue;
                 Player onlineP;
                 String name = op.getName();
                 if (name == null || name.isEmpty()) continue;
@@ -1876,30 +1885,27 @@ implements CommandExecutor {
                 catch (Throwable throwable) {
                     // empty catch block
                 }
+                if (pt <= 0 && dia <= 0 && deb <= 0 && kills <= 0 && deaths <= 0) continue;
                 String skin = this.getCachedPlayerSkin(name);
                 if (skin.isEmpty() && op.isOnline() && (onlineP = op.getPlayer()) != null && !(skin = VanillaBridge.extractSkinHash(onlineP.getPlayerProfile())).isEmpty()) {
                     this.cachePlayerSkin(name, skin);
                 }
                 if (pt > 0) {
-                    playtimeList.add(new StatEntry(this, name, pt, skin));
+                    insertTop10.accept(playtimeList, new StatEntry(this, name, pt, skin));
                 }
                 if (dia > 0) {
-                    diamondList.add(new StatEntry(this, name, dia, skin));
+                    insertTop10.accept(diamondList, new StatEntry(this, name, dia, skin));
                 }
                 if (deb > 0) {
-                    debrisList.add(new StatEntry(this, name, deb, skin));
+                    insertTop10.accept(debrisList, new StatEntry(this, name, deb, skin));
                 }
                 if (kills > 0) {
-                    killList.add(new StatEntry(this, name, kills, skin));
+                    insertTop10.accept(killList, new StatEntry(this, name, kills, skin));
                 }
-                if (deaths <= 0) continue;
-                deathList.add(new StatEntry(this, name, deaths, skin));
+                if (deaths > 0) {
+                    insertTop10.accept(deathList, new StatEntry(this, name, deaths, skin));
+                }
             }
-            playtimeList.sort((a, b) -> Long.compare(b.value, a.value));
-            diamondList.sort((a, b) -> Long.compare(b.value, a.value));
-            debrisList.sort((a, b) -> Long.compare(b.value, a.value));
-            killList.sort((a, b) -> Long.compare(b.value, a.value));
-            deathList.sort((a, b) -> Long.compare(b.value, a.value));
             Function<List, String> listToJson = list -> {
                 StringBuilder sb = new StringBuilder("[");
                 int limit = Math.min(10, list.size());
