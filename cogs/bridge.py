@@ -1784,23 +1784,10 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         view = BridgeStatusView(self)
         await ctx.send(embed=embed, view=view, ephemeral=True)
 
-    # --- КОМАНДА /db_backup (УПРАВЛЕНИЕ БЭКАПАМИ БАЗЫ ДАННЫХ) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !db_backup (УПРАВЛЕНИЕ БЭКАПАМИ БАЗЫ ДАННЫХ) ---
+    @commands.command(
         name="db_backup",
         aliases=["бэкап_бд", "бд_бэкап"],
-        description="[Админ] Создать бэкап tickets.db, посмотреть копии или настроить автоотправку",
-    )
-    @app_commands.describe(
-        action="Действие: now (создать сейчас), list (список), send (отправить файл), channel (канал авто-бэкапов)",
-        channel="Текстовый канал для ежедневных бэкапов (при action=channel)",
-    )
-    @app_commands.choices(
-        action=[
-            app_commands.Choice(name="Создать бэкап сейчас (now)", value="now"),
-            app_commands.Choice(name="Список и статус (list)", value="list"),
-            app_commands.Choice(name="Отправить последний файл в чат (send)", value="send"),
-            app_commands.Choice(name="Назначить канал авто-бэкапов (channel)", value="channel"),
-        ]
     )
     async def db_backup_cmd(
         self,
@@ -1912,22 +1899,12 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed.set_footer(text="Vanilla Land • Конфигурация каналов")
         return embed
 
-    # --- КОМАНДА /setup_channels (ЕДИНАЯ НАСТРОЙКА КАНАЛОВ БОТА) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !setup_channels (ЕДИНАЯ НАСТРОЙКА КАНАЛОВ БОТА) ---
+    @commands.command(
         name="setup_channels",
         aliases=["настройка_каналов", "каналы_бота", "channels_setup"],
-        description="[Админ] Единая настройка всех служебных каналов и категории тикетов",
     )
     @commands.has_permissions(administrator=True)
-    @app_commands.describe(
-        events_channel="Канал событий сервера (входы, выходы, смерти, рестарты)",
-        admin_log_channel="Канал админ-логов и тех. алертов",
-        log_channel="Общий канал логов и автомода",
-        db_backup_channel="Приватный канал для ежедневных бэкапов tickets.db",
-        alts_channel="Канал оповещений о мультиаккаунтах/твинках",
-        tickets_category="Категория, в которой создаются каналы тикетов",
-        ticket_log_channel="Канал для архивов закрытых тикетов",
-    )
     async def setup_channels_cmd(
         self,
         ctx: commands.Context,
@@ -2677,21 +2654,18 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed = view.build_embed()
         await ctx.send(embed=embed, view=view)
 
-    # --- КОМАНДА /top_archive (АРХИВ 3 СЕЗОНА) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !top_archive (АРХИВ 3 СЕЗОНА) ---
+    @commands.command(
         name="top_archive",
         aliases=["архив_топа", "топ_архив", "top3", "топ3"],
-        description="Зал славы 3 сезона (время, алмазы, незерит, PvP и смерти)",
     )
-    @app_commands.describe(category="Категория: playtime, diamonds, debris, kills, deaths")
     async def top_archive_cmd(self, ctx: commands.Context, category: Optional[str] = None):
         await self.top_cmd(ctx, category=category, season=3)
 
-    # --- КОМАНДА /top_reset (ЗАКРЫТИЕ СЕЗОНА И СБРОС ТОПА) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !top_reset (ЗАКРЫТИЕ СЕЗОНА И СБРОС ТОПА) ---
+    @commands.command(
         name="top_reset",
         aliases=["сброс_топа", "вайп_топ"],
-        description="[Админ] Сохранить текущий сезон в архив и начать новый сезон топа",
     )
     @commands.has_permissions(administrator=True)
     async def top_reset_cmd(self, ctx: commands.Context):
@@ -3206,73 +3180,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             footer=f"Онлайн: {up_count}/{len(nodes)} • Общая RAM: {_fmt_size(total_mem_mb)}",
         )
         await ctx.send(embed=embed)
-
-    # --- КОМАНДА /coords ИЛИ !coords (КООРДИНАТЫ ПОСЛЕДНЕЙ СМЕРТИ В ЛС) ---
-    @commands.hybrid_command(
-        name="coords",
-        aliases=["координаты", "death_coords", "смерть_координаты"],
-        description="Получить координаты последней смерти в ЛС бота",
-    )
-    @app_commands.describe(player_name="Ник игрока (опционально)")
-    async def coords_cmd(self, ctx: commands.Context, player_name: Optional[str] = None):
-        if ctx.interaction:
-            await ctx.defer(ephemeral=True)
-
-        if ctx.message:
-            try:
-                await ctx.message.delete()
-            except Exception as suppressed_exc:
-                logger.debug("Bridge non-fatal operation suppressed: %s", suppressed_exc)
-
-        target = (player_name or ctx.author.display_name).strip()
-        data = self.db.get_death_coords(target)
-        if not data and player_name is None:
-            data = self.db.get_death_coords(ctx.author.name)
-
-        if not data:
-            msg = f"Для игрока **{target}** не найдено сохранённых координат последней гибели."
-            try:
-                return await ctx.author.send(msg)
-            except discord.Forbidden:
-                return await ctx.send(f"{ctx.author.mention}, {msg}", delete_after=6)
-
-        world_names = {
-            "world": "🌲 Обычный мир (Верхний мир)",
-            "world_nether": "Нижний мир (Незер / Ад)",
-            "world_the_end": "🌌 Энд (Край)",
-        }
-        w_title = world_names.get(data["world"], f"🗺️ {data['world']}")
-
-        embed = discord.Embed(
-            title=f"📍 Координаты последней смерти • {target}",
-            description="Сохраните эти данные, чтобы быстрее добраться до места гибели и спасти свои ресурсы!",
-            color=Colors.YELLOW,
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.set_thumbnail(url=get_skin_avatar_url(target, None, self.db))
-        embed.add_field(name="🗺️ Измерение", value=w_title, inline=False)
-        embed.add_field(
-            name="📌 Точные координаты",
-            value=f"**X:** `{data['x']}` | **Y:** `{data['y']}` | **Z:** `{data['z']}`",
-            inline=False,
-        )
-        embed.add_field(name="Причина гибели", value=data["reason"] or "Неизвестно", inline=True)
-        embed.add_field(name="Время гибели", value=f"{data['time']} (МСК)", inline=True)
-        embed.set_footer(text="Vanilla Land • Ваши личные координаты смерти")
-
-        try:
-            await ctx.author.send(embed=embed)
-            if ctx.channel and ctx.channel.type != discord.ChannelType.private:
-                await ctx.channel.send(
-                    f"📍 {ctx.author.mention}, координаты гибели отправлены вам в личные сообщения!",
-                    delete_after=6,
-                )
-        except discord.Forbidden:
-            if ctx.channel:
-                await ctx.channel.send(
-                    f"{ctx.author.mention}, у вас закрыты личные сообщения! Откройте ЛС, чтобы бот мог прислать координаты.",
-                    delete_after=7,
-                )
 
     # --- КОМАНДА /check ИЛИ !check <ник> (ДОСЬЕ ИГРОКА ДЛЯ ПЕРСОНАЛА) ---
     @commands.hybrid_command(

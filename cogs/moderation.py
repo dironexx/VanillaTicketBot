@@ -98,23 +98,21 @@ class ModerationCog(commands.Cog, name="Модерация"):
     def __init__(self, bot: commands.Bot, db: DatabaseManager):
         self.bot = bot
         self.db = db
-        self.auto_unmute_loop.start()
-        self.auto_vc_unban_loop.start()
+        self.auto_unpunish_loop.start()
         self.db_maintenance_loop.start()
 
     def cog_unload(self):
-        self.auto_unmute_loop.cancel()
-        self.auto_vc_unban_loop.cancel()
+        self.auto_unpunish_loop.cancel()
         self.db_maintenance_loop.cancel()
 
-    # --- АВТО-РАЗМУТ ---
+    # --- АВТО-СНЯТИЕ ВРЕМЕННЫХ МУТОВ И VC-БАНОВ ---
     @tasks.loop(seconds=30)
-    async def auto_unmute_loop(self):
+    async def auto_unpunish_loop(self):
         try:
             now_ts = time.time()
-            expired = await asyncio.to_thread(self.db.get_expired_mutes, now_ts)
+            expired_mutes = await asyncio.to_thread(self.db.get_expired_mutes, now_ts)
 
-            for user_id, guild_id, _reason in expired:
+            for user_id, guild_id, _reason in expired_mutes:
                 guild = self.bot.get_guild(guild_id)
                 if not guild:
                     await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
@@ -151,21 +149,9 @@ class ModerationCog(commands.Cog, name="Модерация"):
 
                 if should_delete:
                     await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
-        except Exception as e:
-            logger.error(f"Ошибка в auto_unmute_loop: {e}")
 
-    @auto_unmute_loop.before_loop
-    async def before_auto_unmute(self):
-        await self.bot.wait_until_ready()
-
-    # --- АВТО-РАЗБАН ГОЛОСА (VC UNBAN) ---
-    @tasks.loop(seconds=30)
-    async def auto_vc_unban_loop(self):
-        try:
-            now_ts = time.time()
-            expired = await asyncio.to_thread(self.db.get_expired_vc_bans, now_ts)
-
-            for user_id, guild_id, _reason in expired:
+            expired_vc = await asyncio.to_thread(self.db.get_expired_vc_bans, now_ts)
+            for user_id, guild_id, _reason in expired_vc:
                 guild = self.bot.get_guild(guild_id)
                 if not guild:
                     await asyncio.to_thread(self.db.delete_vc_ban, user_id, guild_id)
@@ -192,10 +178,10 @@ class ModerationCog(commands.Cog, name="Модерация"):
                         continue
                 await asyncio.to_thread(self.db.delete_vc_ban, user_id, guild_id)
         except Exception as e:
-            logger.error(f"Ошибка в auto_vc_unban_loop: {e}")
+            logger.error(f"Ошибка в auto_unpunish_loop: {e}")
 
-    @auto_vc_unban_loop.before_loop
-    async def before_auto_vc_unban(self):
+    @auto_unpunish_loop.before_loop
+    async def before_auto_unpunish(self):
         await self.bot.wait_until_ready()
 
     # --- MUTE ---

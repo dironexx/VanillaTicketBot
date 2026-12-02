@@ -335,10 +335,9 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `/verification_lockdown [on/off] [причина]` — Экстренная блокировка верификации (защита от рейдов)\n"
             "• `/healthcheck` (`!статус`) — Аудит сервера, TPS, памяти, прав и моста `[Тех. Админ+]`\n"
             "• `/panic_whitelist [on/off] [kickall]` — Режим изоляции сервера (Panic Whitelist)\n"
-            "• `/audit_perms` — Аудит прав ролей и каналов Discord-сервера\n"
+            "• `!audit_perms` — Аудит прав ролей и каналов Discord-сервера\n"
             "• `/bridge_status` (`!мост_статус`) — Диагностика WebSocket-моста, RTT пинг и история разрывов\n"
-            "• `/stats_graph [24h|7d]` — График онлайна и TPS сервера\n"
-            "• `!alts_channel [#канал]` / `!alts_panel` — Оповещения о твинках и обходе банов"
+            "• `/stats_graph [24h|7d]` — График онлайна и TPS сервера"
         ),
         inline=False,
     )
@@ -346,8 +345,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     embed.add_field(
         name="Управление, бэкапы и ивенты",
         value=(
-            "• `/setup_channels` — Единая настройка всех каналов бота и категории тикетов\n"
-            "• `/db_backup [now|list|send|channel]` — Бэкап и ротация базы данных `tickets.db`\n"
+            "• `!setup_channels` — Единая настройка всех каналов бота и категории тикетов\n"
+            "• `!db_backup [now|list|send|channel]` — Бэкап и ротация базы данных `tickets.db`\n"
             "• `/ticket_reply [add|list|remove|test]` — Автоответы в тикетах (точные и похожие фразы)\n"
             "• `/ticket_roles` — Просмотр всех ролей доступа и пинга в тикетах\n"
             "• `/giveaway` — GUI-конструктор создания и запуска розыгрышей\n"

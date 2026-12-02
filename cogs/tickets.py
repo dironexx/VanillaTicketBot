@@ -1995,13 +1995,11 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         view = UserTicketsView(tickets, target_label, target_id, ctx.guild)
         await ctx.send(embed=view.build_embed(), view=view, ephemeral=True)
 
-    @commands.hybrid_command(
+    @commands.command(
         name="ticket_set_counter",
         aliases=["тикет_счетчик", "тикет_номер"],
-        description="[Админ] Установить текущий номер счетчика тикетов (например 105)",
     )
     @commands.has_permissions(administrator=True)
-    @app_commands.describe(number="Новое значение счётчика тикетов")
     async def ticket_set_counter_cmd(self, ctx: commands.Context, number: int):
         if not is_mod_or_admin(ctx):
             return await ctx.send("Эта команда доступна только администраторам.", ephemeral=True)

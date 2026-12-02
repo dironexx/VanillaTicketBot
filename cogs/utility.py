@@ -357,8 +357,7 @@ class UtilityCog(commands.Cog, name="Утилиты"):
             await poll_msg.add_reaction("👎")
 
     # --- ROLL ---
-    @commands.hybrid_command(name="roll", aliases=["ролл", "кубик", "рандом"], description="Бросить случайное число (1-100 или 1-N)")
-    @app_commands.describe(max_val="Максимальное число (по умолчанию 100)")
+    @commands.command(name="roll", aliases=["ролл", "кубик", "рандом"])
     async def roll_cmd(self, ctx: commands.Context, max_val: Optional[int] = 100):
         maximum = max_val or 100
         if maximum < 2:
@@ -374,8 +373,7 @@ class UtilityCog(commands.Cog, name="Утилиты"):
         await ctx.send(embed=embed)
 
     # --- REMIND ---
-    @commands.hybrid_command(name="remind", aliases=["напомни", "напоминание"], description="Установить напоминание")
-    @app_commands.describe(duration="Через сколько напомнить (например: 10m, 1h, 2d)", text="Текст напоминания")
+    @commands.command(name="remind", aliases=["напомни", "напоминание"])
     async def remind_cmd(self, ctx: commands.Context, duration: str, *, text: str):
         sec = parse_duration_sec(duration)
         if not sec or sec < 10:
