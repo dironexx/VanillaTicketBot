@@ -825,6 +825,8 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 color=Colors.YELLOW,
             )
             await ctx.send(embed=embed)
+        else:
+            await ctx.send("Укажите `!automod on` или `!automod off`", ephemeral=True)
 
     @tasks.loop(hours=24)
     async def db_maintenance_loop(self):
@@ -896,8 +898,6 @@ class ModerationCog(commands.Cog, name="Модерация"):
             color=Colors.GREEN,
         )
         await ctx.send(embed=embed, ephemeral=True)
-        else:
-            await ctx.send("Укажите `!automod on` или `!automod off`", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
