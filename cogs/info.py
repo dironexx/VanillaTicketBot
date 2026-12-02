@@ -466,6 +466,127 @@ class HelpSearchModal(discord.ui.Modal, title="Поиск команды"):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> discord.Embed:
+    guild_icon = guild.icon.url if guild and guild.icon else None
+    if section == "chat":
+        embed = AG.embed(
+            title="Персонал • Модерация чата и голоса",
+            description=(
+                "• `!mute [@user/ответ] [время] [причина]` — Заглушить участника\n"
+                "• `!unmute [@user/ответ] [причина]` — Снять заглушение\n"
+                "• `!kick [@user/ответ] [причина]` — Исключить с сервера\n"
+                "• `!ban [@user/ответ/ID] [причина]` — Заблокировать на сервере\n"
+                "• `!unban <ID> [причина]` — Разблокировать по ID\n"
+                "• `!clear [кол-во]` — Удалить сообщения (1-100)\n"
+                "• `!slowmode [время]` — Задержка отправки сообщений\n"
+                "• `!lock [причина]` / `!unlock` — Блокировка канала\n"
+                "• `!lockall` / `!unlockall` — Анти-рейд блокировка всех каналов\n"
+                "• `!vckick @user` / `!vcban @user [время]` — Голосовые каналы\n"
+                "• `!sync_mute_role` — Настроить запреты роли мута (чаты, ветки, ники)"
+            ),
+            footer="Vanilla Land • Модерация",
+            footer_icon=guild_icon,
+            thumbnail=guild_icon,
+        )
+        return embed
+
+    if section == "tickets":
+        return AG.embed(
+            title="Персонал • Тикеты и поддержка",
+            description=(
+                "• `!history` — Список всех активных тикетов\n"
+                "• `/user_tickets <ник/ID>` (`!тикеты_юзера`) — История обращений игрока\n"
+                "• `!ticketban @user [причина]` / `!ticketunban @user` — ЧС тикетов\n"
+                "• `!ticket_ping_role` — Меню ролей пинга по темам тикетов\n"
+                "• `/ticket_reply` — Настройка автоответов в тикетах\n"
+                "• `!add @user` / `!remove @user` / `!close [причина]` — Внутри тикета"
+            ),
+            footer="Vanilla Land • Тикеты",
+            footer_icon=guild_icon,
+            thumbnail=guild_icon,
+        )
+
+    if section == "mc":
+        return AG.embed(
+            title="Персонал • Сервер Minecraft и прокси",
+            description=(
+                "• `!mban <ник> [причина]` / `!mbanip <ник/IP> [причина]` — Бан на прокси\n"
+                "• `!munban <ник>` / `!munbanip <ник/IP>` — Разбан на прокси\n"
+                "• `!mmute <ник> [срок/причина]` / `!mmuteip <ник/IP>` — Мут на прокси\n"
+                "• `!munmute <ник>` / `!munmuteip <ник/IP>` — Размут на прокси\n"
+                "• `!maintenance [on/off/таймер]` (`!техработы`) — Режим техработ\n"
+                "• `!bc <текст>` (`!announce`) — Объявление в чат Minecraft\n"
+                "• `/whois <ник>` / `!alts <ник/IP>` — Проверка игрока и твинков\n"
+                "• `!invsee <ник>` / `!endersee <ник>` / `!chunks` — Инвентари и чанки\n"
+                "• `/nodes` (`!ноды`) — Статус и нагрузка контейнеров Pterodactyl"
+            ),
+            footer="Vanilla Land • Minecraft",
+            footer_icon=guild_icon,
+            thumbnail=guild_icon,
+        )
+
+    if section == "security":
+        return AG.embed(
+            title="Персонал • Безопасность и автопосты",
+            description=(
+                "• `/healthcheck` (`!статус`) — Диагностика сервера, БД и моста\n"
+                "• `/panic_whitelist [on/off] [kickall]` — Экстренный вайтлист\n"
+                "• `/verification_lockdown [on/off] [причина]` — Блокировка входа\n"
+                "• `/audit_perms` — Аудит прав ролей и каналов\n"
+                "• `!automod [on/off]` — Фильтр ссылок, фишинга и анти-рейд\n"
+                "• `!пост <время> <текст>` — Отложенное объявление в новости\n"
+                "• `!посты` / `!отменить_пост <id>` — Управление отложенными постами\n"
+                "• `/say <текст> [#канал] [as_embed]` — Сообщение от имени бота"
+            ),
+            footer="Vanilla Land • Безопасность",
+            footer_icon=guild_icon,
+            thumbnail=guild_icon,
+        )
+
+    return AG.embed(
+        title="Справочник персонала • Vanilla Land",
+        description=(
+            "Выберите нужный раздел команд в выпадающем списке ниже:\n\n"
+            "• **Модерация чата и голоса** — муты, баны, очистка, каналы\n"
+            "• **Тикеты и поддержка** — история, ЧС, пинги по категориям\n"
+            "• **Minecraft и прокси** — `!mban`/`!mmute`, досье, инвентари, `/nodes`\n"
+            "• **Безопасность и автопосты** — диагностика, паника, отложенные посты"
+        ),
+        footer="Vanilla Land • Персонал",
+        footer_icon=guild_icon,
+        thumbnail=guild_icon,
+    )
+
+
+class ModHelpSelect(discord.ui.Select):
+    def __init__(self, guild: Optional[discord.Guild], author_id: int):
+        self.guild = guild
+        self.author_id = author_id
+        options = [
+            discord.SelectOption(label="Обзор разделов", value="overview", description="Общая памятка для персонала"),
+            discord.SelectOption(label="Модерация чата и голоса", value="chat", description="!mute, !ban, !kick, !clear, !sync_mute_role"),
+            discord.SelectOption(label="Тикеты и поддержка", value="tickets", description="!history, /user_tickets, !ticket_ping_role"),
+            discord.SelectOption(label="Minecraft и прокси", value="mc", description="!mban, !mmute, /whois, !invsee, /nodes"),
+            discord.SelectOption(label="Безопасность и автопосты", value="security", description="/healthcheck, !automod, !пост, /panic_whitelist"),
+        ]
+        super().__init__(placeholder="Выберите раздел персонала...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message(
+                "Эта панель открыта другим сотрудником. Используйте `!mod_help`.", ephemeral=True
+            )
+        val = self.values[0]
+        embed = build_mod_section_embed(self.guild, val)
+        await interaction.response.edit_message(embed=embed, view=self.view)
+
+
+class ModHelpView(discord.ui.View):
+    def __init__(self, guild: Optional[discord.Guild], author_id: int):
+        super().__init__(timeout=180)
+        self.add_item(ModHelpSelect(guild, author_id))
+
+
 class HelpSelectView(discord.ui.View):
     def __init__(self, is_staff: bool, guild: Optional[discord.Guild], author_id: int, bot: Optional[commands.Bot] = None):
         super().__init__(timeout=180)
@@ -809,7 +930,10 @@ class InfoCog(commands.Cog, name="Информация"):
     async def help_mod_cmd(self, ctx: commands.Context):
         if not is_mod_or_admin_check(ctx):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
-        await ctx.send(embed=build_mod_help_embed(ctx.guild))
+        await ctx.send(
+            embed=build_mod_section_embed(ctx.guild, "overview"),
+            view=ModHelpView(ctx.guild, ctx.author.id),
+        )
 
 
 async def setup(bot: commands.Bot):

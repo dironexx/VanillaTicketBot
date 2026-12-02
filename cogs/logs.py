@@ -310,9 +310,23 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         )
         await ctx.send(embed=embed)
 
+    NEWS_COMMENTS_CHANNEL_ID = 1472600303051210937
+
     # --- АНТИ-ИНВАЙТ (ЗАЩИТА ОТ РЕКЛАМЫ ДС-СЕРВЕРОВ) ---
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        if (
+            message.guild
+            and isinstance(message.channel, discord.TextChannel)
+            and message.channel.id == self.NEWS_COMMENTS_CHANNEL_ID
+            and message.type != discord.MessageType.thread_created
+            and message.thread is None
+        ):
+            try:
+                await message.create_thread(name="Комментарии", auto_archive_duration=1440)
+            except Exception as thr_err:
+                logger.debug("Не удалось создать ветку комментариев в новостях: %s", thr_err)
+
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 

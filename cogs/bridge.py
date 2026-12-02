@@ -3293,12 +3293,17 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         ]
         headers = {"Authorization": f"Bearer {ptero_key}", "Accept": "application/json"}
 
-        async def _fetch_one(session: aiohttp.ClientSession, label: str, short_id: str) -> tuple[str, str]:
+        def _fmt_size(mb: float) -> str:
+            if mb >= 1024:
+                return f"{mb / 1024:.1f} ГБ"
+            return f"{mb:.0f} МБ"
+
+        async def _fetch_one(session: aiohttp.ClientSession, label: str, short_id: str) -> tuple[str, str, float, bool]:
             url = f"{ptero_url}/api/client/servers/{short_id}/resources"
             try:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status != 200:
-                        return label, f"Нет доступа / ошибка (HTTP {resp.status})"
+                        return label, f"Ошибка доступа (HTTP {resp.status})", 0.0, False
                     payload = await resp.json()
                     attrs = payload.get("attributes") or {}
                     state = str(attrs.get("current_state") or "unknown").lower()
@@ -3310,30 +3315,37 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                     up_min = uptime_ms // 60000
                     up_h, up_m = divmod(up_min, 60)
                     up_str = f"{up_h}ч {up_m}м" if up_h > 0 else f"{up_m}м"
+                    if state == "starting" and uptime_ms > 120_000:
+                        state = "running"
                     state_ru = {
                         "running": "Онлайн",
                         "starting": "Запуск",
                         "stopping": "Остановка",
                         "offline": "Оффлайн",
                     }.get(state, state)
+                    is_up = state == "running"
                     return (
-                        label,
-                        f"**{state_ru}** • CPU: `{cpu:.1f}%` • RAM: `{mem_mb:.0f} МБ` • Диск: `{disk_mb:.0f} МБ` • Аптайм: `{up_str}`",
+                        f"{label} — {state_ru} ({up_str})",
+                        f"CPU {cpu:.1f}%  |  RAM {_fmt_size(mem_mb)}  |  Диск {_fmt_size(disk_mb)}",
+                        mem_mb,
+                        is_up,
                     )
             except Exception as exc:
-                return label, f"Ошибка запроса: `{type(exc).__name__}`"
+                return f"{label} — Ошибка", f"{type(exc).__name__}", 0.0, False
 
         timeout = aiohttp.ClientTimeout(total=8.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             results = await asyncio.gather(*[_fetch_one(session, lbl, sid) for lbl, sid in nodes])
 
+        up_count = sum(1 for _, _, _, is_up in results if is_up)
+        total_mem_mb = sum(mem for _, _, mem, _ in results)
+        lines = [f"**{title}**\n{metrics}" for title, metrics, _, _ in results]
         embed = AG.embed(
-            title="Статус контейнеров Pterodactyl",
+            title="Состояние серверов",
+            description="\n\n".join(lines),
             color=Colors.BLUE,
-            footer="Vanilla Land • Pterodactyl API",
+            footer=f"Онлайн: {up_count}/{len(nodes)} • Общая RAM: {_fmt_size(total_mem_mb)}",
         )
-        for label, line in results:
-            embed.add_field(name=label, value=line, inline=False)
         await ctx.send(embed=embed)
 
     # --- КОМАНДА /coords ИЛИ !coords (КООРДИНАТЫ ПОСЛЕДНЕЙ СМЕРТИ В ЛС) ---

@@ -36,12 +36,12 @@ async def ping_http_url(url: str, timeout_sec: float = 2.0) -> str:
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout_sec)) as resp:
                 dur = round((time.perf_counter() - t0) * 1000)
                 if resp.status == 200:
-                    return f"🟢 200 OK `{dur} ms`"
-                return f"🟡 {resp.status} `{dur} ms`"
+                    return f"200 OK ({dur} ms)"
+                return f"HTTP {resp.status} ({dur} ms)"
     except asyncio.TimeoutError:
-        return "🔴 Таймаут"
+        return "Таймаут"
     except Exception:
-        return "🔴 Недоступен"
+        return "Недоступен"
 
 
 async def ping_tcp_port(host: str, port: int, timeout_sec: float = 2.0) -> str:
@@ -55,11 +55,11 @@ async def ping_tcp_port(host: str, port: int, timeout_sec: float = 2.0) -> str:
             await writer.wait_closed()
         except Exception:
             pass
-        return f"🟢 Открыт `{dur} ms`"
+        return f"Открыт ({dur} ms)"
     except asyncio.TimeoutError:
-        return "🔴 Таймаут"
+        return "Таймаут"
     except Exception:
-        return "🔴 Недоступен"
+        return "Недоступен"
 
 def get_bridge_cog(client_or_bot):
     """Надёжно находит ког моста Minecraft по имени класса, атрибуту или ключу"""
@@ -1397,7 +1397,7 @@ class HealthcheckAdminView(ui.View):
 
         # 4. База данных SQLite (I/O замер) и размер файла
         db_speed = 0.0
-        db_status = "🔴 Ошибка"
+        db_status = "Ошибка"
         db_stats = {}
         db_size_str = "N/A"
         if db:
@@ -1405,14 +1405,14 @@ class HealthcheckAdminView(ui.View):
                 t0 = time.perf_counter()
                 await asyncio.to_thread(_db_quick_check, db)
                 db_speed = round((time.perf_counter() - t0) * 1000, 2)
-                db_status = f"🟢 `{db_speed} ms` (PRAGMA OK)"
+                db_status = f"{db_speed} ms (OK)"
                 if hasattr(db, "get_db_stats"):
                     db_stats = db.get_db_stats()
                 if os.path.exists(Config.DB_PATH):
                     db_size_kb = round(os.path.getsize(Config.DB_PATH) / 1024, 1)
                     db_size_str = f"{db_size_kb} KB"
             except Exception as e:
-                db_status = f"🔴 Сбой: {e}"
+                db_status = f"Сбой: {e}"
 
         # 5. Реальное дисковое пространство хостинга (SSD)
         try:
@@ -1420,8 +1420,7 @@ class HealthcheckAdminView(ui.View):
             used_gb = round(d_used / (1024 ** 3), 1)
             total_gb = round(d_total / (1024 ** 3), 1)
             disk_pct = round((d_used / d_total) * 100, 1)
-            disk_bar = make_gauge_bar(d_used, d_total, 8)
-            disk_str = f"`[{disk_bar}]` {used_gb} / {total_gb} GB *({disk_pct}%)*"
+            disk_str = f"{used_gb} / {total_gb} GB ({disk_pct}%)"
         except Exception:
             disk_str = "Штатный"
 
@@ -1433,9 +1432,12 @@ class HealthcheckAdminView(ui.View):
             store_task = ping_http_url(Config.DONATE_URL, timeout_sec=2.0)
             tcp_res, site_res, store_res = await asyncio.gather(tcp_task, site_task, store_task)
         except Exception:
-            tcp_res = "🟢 Открыт"
-            site_res = "*Не настроен*"
-            store_res = "*Не настроен*"
+            tcp_res = "Открыт"
+            site_res = "Не настроен"
+            store_res = "Не настроен"
+
+        if tcp_res in ("Недоступен", "Таймаут") and bridge_connected:
+            tcp_res = "Доступен через мост"
 
         # 7. Права бота и безопасность
         perms = getattr(guild.me, "guild_permissions", None) if (guild and getattr(guild, "me", None)) else None
@@ -1446,10 +1448,11 @@ class HealthcheckAdminView(ui.View):
             "Аудит": perms.view_audit_log if perms else False,
         }
         missing_perms = [name for name, has in critical_perms.items() if not has]
-        perms_status = "🟢 Все 4 разрешения активны" if not missing_perms else f"🔴 Не хватает: {', '.join(missing_perms)}"
+        perms_status = "Все 4 активны" if not missing_perms else f"Не хватает: {', '.join(missing_perms)}"
 
+        automod_on = db.is_automod_enabled() if (db and hasattr(db, "is_automod_enabled")) else True
         lockdown_on = (db.get_setting("verification_lockdown_enabled") == "true") if db else False
-        lockdown_str = "🔴 Включен" if lockdown_on else "🟢 Выключен"
+        raid_str = "Локдаун активен" if lockdown_on else ("Автозащита включена" if automod_on else "Выключен")
 
         # 8. Память бота и задачи
         ram_mb = "N/A"
@@ -1485,9 +1488,9 @@ class HealthcheckAdminView(ui.View):
         )
         embed.description = (
             f"### {status_title}\n"
-            f"> **Адрес сервера:** `{ip_display}:25565` • **Версия:** `26.3 Java`\n"
-            f"> **Аптайм Minecraft:** {mc_uptime_str} • **Аптайм бота:** <t:{bot_start_ts}:R>\n"
-            f"> **Срез данных:** <t:{now_ts}:T> (<t:{now_ts}:R>)"
+            f"Адрес сервера: `{ip_display}` • Мост: `{'Подключён' if bridge_connected else 'Отключён'}`\n"
+            f"Аптайм Minecraft: {mc_uptime_str} • Аптайм бота: <t:{bot_start_ts}:R>\n"
+            f"Срез данных: <t:{now_ts}:T> (<t:{now_ts}:R>)"
         )
 
         # Модуль 1: Сеть и веб-сервисы (inline=True)
@@ -1496,8 +1499,8 @@ class HealthcheckAdminView(ui.View):
             name="Сеть и веб-сервисы",
             value=(
                 f"• **Игровой порт:** {tcp_res}\n"
-                f"• **WebSocket мост:** `{bridge_status_str}`\n"
-                f"• **Discord Gateway:** `{discord_ping} ms`\n"
+                f"• **WebSocket мост:** {bridge_status_str}\n"
+                f"• **Discord Gateway:** {discord_ping} ms\n"
                 f"• **Сайт проекта:** {site_res}\n"
                 f"• **Магазин:** {store_res}"
             ),
@@ -1510,8 +1513,8 @@ class HealthcheckAdminView(ui.View):
             value=(
                 f"• **Диск SSD:** {disk_str}\n"
                 f"• **База SQLite:** {db_status}\n"
-                f"• **RAM процесса:** `{ram_mb}` ({tasks_cnt} задач)\n"
-                f"• **Размер БД:** `{db_size_str}`"
+                f"• **RAM процесса:** {ram_mb} ({tasks_cnt} задач)\n"
+                f"• **Размер БД:** {db_size_str}"
             ),
             inline=True,
         )
@@ -1521,8 +1524,8 @@ class HealthcheckAdminView(ui.View):
         embed.add_field(
             name="Безопасность и доступ",
             value=(
-                f"• **Активных тикетов:** `{active_tickets_cnt}`\n"
-                f"• **Рейд-фильтр:** {lockdown_str}\n"
+                f"• **Активных тикетов:** {active_tickets_cnt}\n"
+                f"• **Анти-рейд / защита:** {raid_str}\n"
                 f"• **Discord права:** {perms_status}"
             ),
             inline=False,
@@ -1616,7 +1619,7 @@ class HealthcheckAdminView(ui.View):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @ui.button(label="Экспорт дампа", style=discord.ButtonStyle.secondary, emoji="📄", custom_id="hc:dump", row=0)
+    @ui.button(label="Экспорт дампа", style=discord.ButtonStyle.secondary, custom_id="hc:dump", row=0)
     async def dump_btn(self, interaction: discord.Interaction, button: ui.Button):
         bot = self.security_cog.bot
         bridge_cog = get_bridge_cog(bot)
