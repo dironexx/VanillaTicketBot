@@ -1257,14 +1257,44 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def update_vc_loop(self):
         now = time.time()
 
-        # 1. Очистка in-memory кэшей от утечек памяти (LRU sweep)
+        # 1. Очистка in-memory кэшей от утечек памяти (по таймеру > 30 мин и LRU sweep)
+        stale_stats = [k for k, (t, _) in self.cached_player_stats.items() if now - t > 1800.0]
+        for k in stale_stats:
+            self.cached_player_stats.pop(k, None)
         if len(self.cached_player_stats) > 300:
-            stale_stats = [k for k, (t, _) in self.cached_player_stats.items() if now - t > 300.0]
-            for k in stale_stats:
+            for k in list(self.cached_player_stats.keys())[: len(self.cached_player_stats) - 300]:
                 self.cached_player_stats.pop(k, None)
-            if len(self.cached_player_stats) > 300:
-                for k in list(self.cached_player_stats.keys())[:100]:
-                    self.cached_player_stats.pop(k, None)
+
+        # 1.5 Watchdog WebSocket-моста (принудительный сброс «полуживого» сокета при тишине > 95 сек)
+        if self.active_sockets:
+            stale_ws = []
+            async with self._sockets_lock:
+                for ws in list(self.active_sockets):
+                    meta = self._socket_meta.get(id(ws))
+                    last_pkt = float(meta.get("last_packet_at", now)) if meta else now
+                    if (now - last_pkt) > 95.0:
+                        stale_ws.append(ws)
+                for ws in stale_ws:
+                    self.active_sockets.discard(ws)
+            if stale_ws:
+                for ws in stale_ws:
+                    try:
+                        if not ws.closed:
+                            await ws.close()
+                    except Exception:
+                        pass
+                logger.warning("Watchdog моста: сброшено зависших сокетов: %d (нет пакетов > 95 сек)", len(stale_ws))
+                admin_ch = self.bot.get_channel(Config.ADMIN_LOG_CHANNEL_ID) or self.bot.get_channel(Config.LOG_CHANNEL_ID)
+                if admin_ch and isinstance(admin_ch, discord.TextChannel):
+                    try:
+                        await admin_ch.send(
+                            embed=AG.warning(
+                                "Watchdog моста: сброс зависшего сокета",
+                                "Соединение с сервером не присылало пакеты более 95 секунд и было принудительно перезапущено.",
+                            )
+                        )
+                    except Exception:
+                        pass
 
         if len(self.last_stream_alert) > 200:
             stale_streams = [uid for uid, t in self.last_stream_alert.items() if now - t > 21600.0]
@@ -3228,6 +3258,79 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     @app_commands.describe(target="Никнейм или IP-адрес", reason="Причина (не обязательно)")
     async def munmuteip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
         await self._run_mc_punishment(ctx, "unmuteip", "Minecraft • Размут по IP", target, reason)
+
+    @commands.hybrid_command(
+        name="nodes",
+        aliases=["ноды", "контейнеры", "сервера_статус"],
+        description="Статус всех контейнеров Pterodactyl (CPU, RAM, диск, аптайм)",
+    )
+    async def nodes_cmd(self, ctx: commands.Context):
+        if not is_mod_or_admin(ctx):
+            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+
+        ptero_url = (getattr(Config, "PTERODACTYL_URL", "") or os.getenv("PTERODACTYL_URL", "")).strip().rstrip("/")
+        ptero_key = (getattr(Config, "PTERODACTYL_API_KEY", "") or os.getenv("PTERODACTYL_API_KEY", "")).strip()
+        if not ptero_url or not ptero_key:
+            return await ctx.send(
+                "Не настроен Pterodactyl API. Укажите `PTERODACTYL_URL` и `PTERODACTYL_API_KEY` в `.env`.",
+                ephemeral=True,
+            )
+
+        if ctx.interaction:
+            await ctx.defer()
+
+        nodes = [
+            ("Лобби", "a309765e"),
+            ("Авторизация", "f3e02771"),
+            ("Velocity", "0ecc2801"),
+            ("Mineguard", "b9f08580"),
+            ("Основной бот", "6c055cd1"),
+            ("Новостной бот", "4b538e4a"),
+        ]
+        headers = {"Authorization": f"Bearer {ptero_key}", "Accept": "application/json"}
+
+        async def _fetch_one(session: aiohttp.ClientSession, label: str, short_id: str) -> tuple[str, str]:
+            url = f"{ptero_url}/api/client/servers/{short_id}/resources"
+            try:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        return label, f"Нет доступа / ошибка (HTTP {resp.status})"
+                    payload = await resp.json()
+                    attrs = payload.get("attributes") or {}
+                    state = str(attrs.get("current_state") or "unknown").lower()
+                    res = attrs.get("resources") or {}
+                    cpu = float(res.get("cpu_absolute", 0.0))
+                    mem_mb = float(res.get("memory_bytes", 0)) / (1024 * 1024)
+                    disk_mb = float(res.get("disk_bytes", 0)) / (1024 * 1024)
+                    uptime_ms = int(res.get("uptime", 0) or 0)
+                    up_min = uptime_ms // 60000
+                    up_h, up_m = divmod(up_min, 60)
+                    up_str = f"{up_h}ч {up_m}м" if up_h > 0 else f"{up_m}м"
+                    state_ru = {
+                        "running": "Онлайн",
+                        "starting": "Запуск",
+                        "stopping": "Остановка",
+                        "offline": "Оффлайн",
+                    }.get(state, state)
+                    return (
+                        label,
+                        f"**{state_ru}** • CPU: `{cpu:.1f}%` • RAM: `{mem_mb:.0f} МБ` • Диск: `{disk_mb:.0f} МБ` • Аптайм: `{up_str}`",
+                    )
+            except Exception as exc:
+                return label, f"Ошибка запроса: `{type(exc).__name__}`"
+
+        timeout = aiohttp.ClientTimeout(total=8.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            results = await asyncio.gather(*[_fetch_one(session, lbl, sid) for lbl, sid in nodes])
+
+        embed = AG.embed(
+            title="Статус контейнеров Pterodactyl",
+            color=Colors.BLUE,
+            footer="Vanilla Land • Pterodactyl API",
+        )
+        for label, line in results:
+            embed.add_field(name=label, value=line, inline=False)
+        await ctx.send(embed=embed)
 
     # --- КОМАНДА /coords ИЛИ !coords (КООРДИНАТЫ ПОСЛЕДНЕЙ СМЕРТИ В ЛС) ---
     @commands.hybrid_command(

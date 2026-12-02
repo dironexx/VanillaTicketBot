@@ -236,6 +236,32 @@ def get_all_mute_roles(guild: discord.Guild, db: Optional[DatabaseManager] = Non
     return found
 
 
+async def sync_mute_role_channel(
+    channel: discord.abc.GuildChannel,
+    mute_role: discord.Role,
+    db: Optional[DatabaseManager] = None,
+) -> bool:
+    """Выставляет запреты для роли мута (чаты, треды, форумы, реакции), не трогая тикеты."""
+    if not isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.CategoryChannel)):
+        return False
+    if channel.name.startswith("тикет-") or (db and db.is_ticket_channel(channel.id)):
+        return False
+
+    ow = channel.overwrites_for(mute_role)
+    changed = False
+    for attr in ("send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads", "add_reactions"):
+        if getattr(ow, attr, None) is not False:
+            setattr(ow, attr, False)
+            changed = True
+    if not changed:
+        return False
+    try:
+        await channel.set_permissions(mute_role, overwrite=ow, reason="Защита от обхода мута (чаты/треды/форумы)")
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+
+
 async def grant_verified_role(member: discord.Member, guild: discord.Guild, db: Optional[DatabaseManager], interaction: discord.Interaction):
     """Атомарная выдача роли верифицированного, удаление unverified и сохранение мута"""
     verified_role = get_verified_role(guild, db)

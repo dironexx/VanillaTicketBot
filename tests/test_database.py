@@ -16,6 +16,7 @@ class DatabaseTests(unittest.TestCase):
         self.db = DatabaseManager(str(base / "test.db"), str(base / "transcripts"))
 
     def tearDown(self):
+        self.db.close()
         self.tmp.cleanup()
 
     def test_record_login_statuses(self):

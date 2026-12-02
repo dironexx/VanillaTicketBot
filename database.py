@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
@@ -28,6 +29,8 @@ class DatabaseManager:
         self.db_path = db_path
         self.transcripts_dir = transcripts_dir
         self.counter_file = os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "ticket_counter.txt")
+        self._conn_lock = threading.RLock()
+        self._conn: Optional[sqlite3.Connection] = None
         self.init_db()
 
     def _read_external_counter(self) -> int:
@@ -74,6 +77,13 @@ class DatabaseManager:
             self.db_path,
             error,
         )
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
         timestamp = int(time.time())
         corrupt_backup = f"{self.db_path}.corrupted_{timestamp}"
         for ext in ("", "-wal", "-shm"):
@@ -127,7 +137,8 @@ class DatabaseManager:
         for attempt in range(max_retries):
             conn = None
             try:
-                conn = sqlite3.connect(self.db_path, timeout=30.0)
+                conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA busy_timeout=30000;")
                 return conn
@@ -139,7 +150,7 @@ class DatabaseManager:
                         logger.debug("Failed to close sqlite connection on error: %s", cl_err)
                 if not _recovering and self._is_corrupt_error(err):
                     self._recover_corrupted_db(err)
-                    conn = sqlite3.connect(self.db_path, timeout=30.0)
+                    conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
                     try:
                         conn.execute("PRAGMA journal_mode=WAL;")
                         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -155,15 +166,20 @@ class DatabaseManager:
 
     @contextmanager
     def _get_connection(self):
-        conn = self._open_connection()
-        try:
-            with conn:
-                yield conn
-        finally:
+        with self._conn_lock:
+            if self._conn is None:
+                self._conn = self._open_connection()
+            conn = self._conn
             try:
-                conn.close()
-            except Exception as cl_err:
-                logger.debug("Failed to close sqlite context connection: %s", cl_err)
+                with conn:
+                    yield conn
+            except sqlite3.DatabaseError:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                raise
 
     def _create_tables(self, conn: sqlite3.Connection) -> None:
         conn.execute("""
@@ -2093,12 +2109,43 @@ class DatabaseManager:
             conn.commit()
             return cur.rowcount > 0
 
-    def close(self):
-        """Выполняет корректный чекпоинт WAL и бэкап при завершении работы бота."""
+    def cleanup_old_records(self, days: int = 90) -> dict[str, int]:
+        """Удаляет старые записи метрик/логов старше N дней и раз в месяц запускает VACUUM."""
+        cutoff = time.time() - max(1, int(days)) * 86400
+        deleted = {"server_stats_history": 0, "login_history": 0, "processed_member_events": 0}
+        with self._get_connection() as conn:
+            for tbl, col in (
+                ("server_stats_history", "ts"),
+                ("login_history", "login_time"),
+                ("processed_member_events", "processed_at"),
+            ):
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} < ?", (cutoff,))
+                deleted[tbl] = int(cur.rowcount or 0)
+            conn.commit()
+
+        # Раз в 30 дней делаем чекпоинт + VACUUM
         try:
-            with self._get_connection() as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            last_vac = float(self.get_setting("last_vacuum_ts", "0") or 0)
+            if (time.time() - last_vac) >= 30 * 86400:
+                with self._conn_lock:
+                    if self._conn is not None:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        self._conn.execute("VACUUM;")
+                self.set_setting("last_vacuum_ts", str(int(time.time())))
+        except Exception as e:
+            logger.debug("Ошибка VACUUM при очистке БД: %s", e)
+
+        return deleted
+
+    def close(self):
+        """Выполняет корректный чекпоинт WAL, бэкап и закрывает постоянное соединение."""
+        try:
             self.backup_db()
+            with self._conn_lock:
+                if self._conn is not None:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    self._conn.close()
+                    self._conn = None
             logger.info("База данных успешно чекпоинтирована и сохранен бэкап.")
         except Exception as e:
             logger.debug("Ошибка при закрытии БД: %s", e)

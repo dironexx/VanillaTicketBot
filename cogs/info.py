@@ -324,6 +324,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `!online` — Онлайн, TPS и список игроков (состояние моста)\n"
             "• `!mban` / `!mbanip` / `!munban` / `!munbanip` — Бан и разбан на сервере MC\n"
             "• `!mmute` / `!mmuteip` / `!munmute` / `!munmuteip` — Мут и размут на сервере MC\n"
+            "• `/nodes` (`!ноды`) — Статус и нагрузка контейнеров Pterodactyl\n"
+            "• `!sync_mute_role` — Настроить запреты роли мута по всем каналам\n"
             "• `!пост <время> <текст>` / `!посты` / `!отменить_пост <id>` — Отложенные объявления"
         ),
         inline=False,

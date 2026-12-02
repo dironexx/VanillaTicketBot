@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 from config import Config
 from database import DatabaseManager
 from design import AG, Colors
-from cogs.verification import get_mute_role, get_all_mute_roles
+from cogs.verification import get_mute_role, get_all_mute_roles, sync_mute_role_channel
 
 logger = logging.getLogger("VanillaBot.Moderation")
 
@@ -100,10 +100,12 @@ class ModerationCog(commands.Cog, name="Модерация"):
         self.db = db
         self.auto_unmute_loop.start()
         self.auto_vc_unban_loop.start()
+        self.db_maintenance_loop.start()
 
     def cog_unload(self):
         self.auto_unmute_loop.cancel()
         self.auto_vc_unban_loop.cancel()
+        self.db_maintenance_loop.cancel()
 
     # --- АВТО-РАЗМУТ ---
     @tasks.loop(seconds=30)
@@ -823,6 +825,77 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 color=Colors.YELLOW,
             )
             await ctx.send(embed=embed)
+
+    @tasks.loop(hours=24)
+    async def db_maintenance_loop(self):
+        try:
+            res = await asyncio.to_thread(self.db.cleanup_old_records, 90)
+            total = sum(res.values())
+            if total > 0:
+                logger.info("Очистка старых записей БД (>90 дн.): %s", res)
+        except Exception as e:
+            logger.debug("Ошибка обслуживания БД: %s", e)
+
+    @db_maintenance_loop.before_loop
+    async def _before_db_maintenance(self):
+        await self.bot.wait_until_ready()
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        guild = getattr(channel, "guild", None)
+        if not guild:
+            return
+        for mute_role in get_all_mute_roles(guild, self.db):
+            await sync_mute_role_channel(channel, mute_role, self.db)
+
+    @commands.hybrid_command(
+        name="sync_mute_role",
+        aliases=["синхронизировать_мут", "sync_mute"],
+        description="Настроить запреты для роли мута (чаты, ветки, форумы, смена ника)",
+    )
+    async def sync_mute_role_cmd(self, ctx: commands.Context):
+        if not ctx.guild:
+            return await ctx.send("Команда доступна только на сервере.", ephemeral=True)
+        if not (isinstance(ctx.author, discord.Member) and (ctx.author.guild_permissions.administrator or ctx.author.id == ctx.guild.owner_id)):
+            return await ctx.send("Эта команда доступна только администраторам.", ephemeral=True)
+
+        mute_roles = get_all_mute_roles(ctx.guild, self.db)
+        if not mute_roles:
+            return await ctx.send("Роль мута не найдена. Привяжите её через `!set_mute_role @роль`.", ephemeral=True)
+
+        if ctx.interaction:
+            await ctx.defer(ephemeral=True)
+        else:
+            await ctx.send("Настраиваю права роли мута по каналам...", delete_after=5)
+
+        updated_channels = 0
+        updated_roles = 0
+        for mute_role in mute_roles:
+            if ctx.guild.me and ctx.guild.me.top_role > mute_role and mute_role.permissions.change_nickname:
+                try:
+                    new_perms = mute_role.permissions
+                    new_perms.update(change_nickname=False)
+                    await mute_role.edit(permissions=new_perms, reason="Запрет смены ника в муте")
+                    updated_roles += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+            for ch in ctx.guild.channels:
+                if await sync_mute_role_channel(ch, mute_role, self.db):
+                    updated_channels += 1
+
+        roles_str = ", ".join(r.mention for r in mute_roles)
+        embed = AG.embed(
+            title="Синхронизация роли мута завершена",
+            description=(
+                f"• **Роли:** {roles_str}\n"
+                f"• **Обновлено каналов/веток/форумов:** `{updated_channels}`\n"
+                f"• **Отключена смена ника у ролей:** `{updated_roles}`\n"
+                "• **Исключение:** каналы тикетов сохраняют доступ."
+            ),
+            color=Colors.GREEN,
+        )
+        await ctx.send(embed=embed, ephemeral=True)
         else:
             await ctx.send("Укажите `!automod on` или `!automod off`", ephemeral=True)
 

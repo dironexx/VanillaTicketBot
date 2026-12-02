@@ -1891,6 +1891,9 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                     )
                 return
 
+            if len(self.active_player_ips) > 1000:
+                for old_p in list(self.active_player_ips.keys())[:200]:
+                    self.active_player_ips.pop(old_p, None)
             self.active_player_ips[player.lower()] = clean_ip
 
     async def handle_alts_bans_result(self, data: dict):

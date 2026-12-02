@@ -72,6 +72,7 @@ class BridgeLogicTests(unittest.TestCase):
             db.reset_top_deaths()
             self.assertEqual(db.get_player_deaths("Steve")[0], 0)
             self.assertIsNone(db.get_death_coords("Steve"))
+            db.close()
 
     def test_alt_check_auto_vs_manual(self):
         fake = SimpleNamespace(_alt_check_requests={}, _alt_check_manual={})
@@ -194,6 +195,7 @@ class BridgeLogicTests(unittest.TestCase):
             self.assertEqual(n1, 1)
             self.assertEqual(n2, 2)
             self.assertEqual(n3, 3)
+            db.close()
 
     def test_offline_mail_flow(self):
         import tempfile
@@ -224,6 +226,7 @@ class BridgeLogicTests(unittest.TestCase):
             read_cnt = db.mark_mail_read("alex")
             self.assertEqual(read_cnt, 2)
             self.assertEqual(db.count_unread_mail("alex"), 0)
+            db.close()
 
     def test_suspect_summary(self):
         import tempfile
@@ -248,6 +251,7 @@ class BridgeLogicTests(unittest.TestCase):
             # Должен подтянуть алерт
             self.assertEqual(len(summary["alerts"]), 1)
             self.assertEqual(summary["alerts"][0]["banned_nick"], "BannedUser")
+            db.close()
 
     def test_profile_card_renderer(self):
         from cogs.inventory_renderer import render_profile_card
@@ -385,6 +389,7 @@ class BridgeLogicTests(unittest.TestCase):
 
         fd, db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
+        db = None
         try:
             db = DatabaseManager(db_path)
             mute_role = MagicMock(spec=discord.Role)
@@ -415,6 +420,8 @@ class BridgeLogicTests(unittest.TestCase):
             member.timeout.assert_awaited_once_with(None, reason="Доступ к тикету (мут сохранён через роль)")
             self.assertTrue(db.is_user_muted(456, 123))
         finally:
+            if db is not None:
+                db.close()
             if os.path.exists(db_path):
                 os.remove(db_path)
 
@@ -441,6 +448,10 @@ class BridgeLogicTests(unittest.TestCase):
             self.assertFalse(truncated)
             self.assertIn("[12:00] Player: Привет", preview)
         finally:
+            try:
+                db.close()
+            except Exception:
+                pass
             for p in (db_path, txt_path):
                 if os.path.exists(p):
                     os.remove(p)
@@ -462,6 +473,7 @@ class BridgeLogicTests(unittest.TestCase):
 
         fd, db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
+        db = None
         try:
             db = DatabaseManager(db_path)
             pid = db.add_scheduled_post(1472600303051210937, 1, "Admin", "Вайп", "Скоро открытие", time.time() - 5)
@@ -471,6 +483,8 @@ class BridgeLogicTests(unittest.TestCase):
             self.assertTrue(db.delete_scheduled_post(pid))
             self.assertEqual(db.list_scheduled_posts(), [])
         finally:
+            if db is not None:
+                db.close()
             if os.path.exists(db_path):
                 os.remove(db_path)
 
@@ -493,6 +507,37 @@ class BridgeLogicTests(unittest.TestCase):
         roles = get_all_mute_roles(guild, None)
         self.assertIn(r_lim, roles)
         self.assertNotIn(r_other, roles)
+
+    def test_db_cleanup_old_records_and_image_cache_limit(self):
+        import tempfile
+        import os
+        import time
+        from database import DatabaseManager
+        from cogs.logs import LogsCog
+
+        self.assertEqual(LogsCog.MAX_IMAGE_CACHE_BYTES, 32 * 1024 * 1024)
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        db = DatabaseManager(db_path)
+        try:
+            old_ts = time.time() - 100 * 86400
+            with db._get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO server_stats_history (ts, online, max_players, tps, mspt) VALUES (?, 1, 10, 20.0, 10.0)",
+                    (old_ts,),
+                )
+                conn.execute(
+                    "INSERT INTO login_history (player_name, ip, login_time, status) VALUES ('Old', '1.1.1.1', ?, 'SUCCESS')",
+                    (old_ts,),
+                )
+            res = db.cleanup_old_records(days=90)
+            self.assertEqual(res["server_stats_history"], 1)
+            self.assertEqual(res["login_history"], 1)
+        finally:
+            db.close()
+            if os.path.exists(db_path):
+                os.remove(db_path)
 
 
 if __name__ == "__main__":

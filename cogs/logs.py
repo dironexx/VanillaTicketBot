@@ -115,6 +115,8 @@ class AntiInviteActionView(ui.View):
 
 
 class LogsCog(commands.Cog, name="Логирование и Защита"):
+    MAX_IMAGE_CACHE_BYTES = 32 * 1024 * 1024  # 32 МБ общий лимит кэша вложений
+
     def __init__(self, bot: commands.Bot, db: DatabaseManager):
         self.bot = bot
         self.db = db
@@ -122,14 +124,23 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         self._mem_events: dict[str, float] = {}
         self._msg_cache: dict[int, dict] = {}
         self._msg_order: deque[int] = deque()
+        self._msg_cache_bytes: int = 0
+        self._recent_new_joins: deque[float] = deque()
+        self._spam_wave: dict[str, deque[tuple[float, int]]] = {}
+        self._last_raid_alert_ts: float = 0.0
+
+    def _evict_oldest_cached_message(self) -> None:
+        if not self._msg_order:
+            return
+        oldest_id = self._msg_order.popleft()
+        removed = self._msg_cache.pop(oldest_id, None)
+        if removed:
+            self._msg_cache_bytes = max(0, self._msg_cache_bytes - int(removed.get("bytes_size", 0)))
 
     async def _cache_message(self, message: discord.Message) -> None:
-        """Кэширует текст и медиа последних 800 сообщений в памяти на случай очистки кэша Discord."""
-        if len(self._msg_order) >= 800:
-            oldest_id = self._msg_order.popleft()
-            self._msg_cache.pop(oldest_id, None)
-
+        """Кэширует текст и медиа последних 800 сообщений в пределах общего лимита 32 МБ."""
         att_cache: list[dict] = []
+        entry_bytes = 0
         image_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif")
         for idx, att in enumerate(message.attachments):
             fname_low = (att.filename or "").lower().split("?")[0]
@@ -139,6 +150,8 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
             if is_img and len(att_cache) < 2 and getattr(att, "size", 0) <= 2 * 1024 * 1024:
                 try:
                     raw_bytes = await att.read()
+                    if raw_bytes:
+                        entry_bytes += len(raw_bytes)
                 except Exception:
                     raw_bytes = None
             att_cache.append({
@@ -149,14 +162,69 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
                 "bytes": raw_bytes,
             })
 
+        while len(self._msg_order) >= 800 or (
+            self._msg_order and (self._msg_cache_bytes + entry_bytes) > self.MAX_IMAGE_CACHE_BYTES
+        ):
+            self._evict_oldest_cached_message()
+
         self._msg_order.append(message.id)
+        self._msg_cache_bytes += entry_bytes
         self._msg_cache[message.id] = {
             "author_id": message.author.id,
             "author_mention": message.author.mention,
             "channel_id": message.channel.id,
             "content": message.clean_content or "",
             "attachments": att_cache,
+            "bytes_size": entry_bytes,
         }
+
+    async def _trigger_antiraid_alert(
+        self,
+        guild: discord.Guild,
+        reason_text: str,
+        target_channels: list[discord.TextChannel],
+        slowmode_sec: int = 15,
+    ) -> None:
+        now = time.time()
+        if (now - self._last_raid_alert_ts) < 180.0:
+            return
+        self._last_raid_alert_ts = now
+
+        changed_chs: list[str] = []
+        for ch in target_channels[:8]:
+            if ch.name.startswith("тикет-") or self.db.is_ticket_channel(ch.id):
+                continue
+            if ch.slowmode_delay < slowmode_sec:
+                try:
+                    await ch.edit(slowmode_delay=slowmode_sec, reason="Анти-рейд защита")
+                    changed_chs.append(ch.mention)
+                except Exception:
+                    pass
+
+        alert_ch = self.get_admin_channel(guild) or self.get_log_channel(guild)
+        if not alert_ch:
+            return
+
+        mod_mentions = " ".join(
+            f"<@&{rid}>" for rid in Config.MOD_ROLE_IDS if guild.get_role(rid) is not None
+        )
+        embed = AG.embed(
+            title="Сработала анти-рейд защита",
+            description=(
+                f"• **Причина:** {reason_text}\n"
+                f"• **Slowmode ({slowmode_sec} сек.):** {', '.join(changed_chs) if changed_chs else 'уже активен'}"
+            ),
+            color=Colors.RED,
+            footer="Vanilla Land • Анти-рейд",
+        )
+        try:
+            await alert_ch.send(
+                content=mod_mentions or None,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+        except Exception:
+            pass
 
     def get_log_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel]:
         # 1. Из базы данных
@@ -235,6 +303,30 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         # Проверка включения автомодерации
         if not self.db.is_automod_enabled():
             return
+
+        # Анти-рейд: волна одинаковых сообщений (>= 5 за 15 сек)
+        norm_text = " ".join(message.content.lower().split())
+        if len(norm_text) >= 4:
+            now_msg = time.time()
+            dq = self._spam_wave.setdefault(norm_text[:180], deque())
+            dq.append((now_msg, message.author.id))
+            while dq and (now_msg - dq[0][0]) > 15.0:
+                dq.popleft()
+            if len(self._spam_wave) > 250:
+                self._spam_wave = {k: v for k, v in self._spam_wave.items() if v and (now_msg - v[-1][0]) <= 15.0}
+            if len(dq) >= 5:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                if isinstance(message.channel, discord.TextChannel):
+                    await self._trigger_antiraid_alert(
+                        message.guild,
+                        f"Волна одинаковых сообщений ({len(dq)} за 15 сек) в {message.channel.mention}",
+                        [message.channel],
+                        slowmode_sec=10,
+                    )
+                return
 
         content_lower = message.content.lower()
         is_violation = False
@@ -543,6 +635,28 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         if hasattr(self.db, "claim_member_event") and not self.db.claim_member_event(member.id, "join", window_sec=45.0):
             logger.debug("Игнорирование DB дублирующего события входа для %s (%s)", member.name, member.id)
             return
+
+        # Анти-рейд: >= 5 свежих аккаунтов (< 7 дней) за 30 секунд
+        try:
+            age_sec = (datetime.now(timezone.utc) - member.created_at).total_seconds()
+            if age_sec < 7 * 86400:
+                self._recent_new_joins.append(now)
+                while self._recent_new_joins and (now - self._recent_new_joins[0]) > 30.0:
+                    self._recent_new_joins.popleft()
+                if len(self._recent_new_joins) >= 5 and self.db.is_automod_enabled():
+                    public_chs = [
+                        ch for ch in member.guild.text_channels
+                        if not ch.name.startswith("тикет-")
+                        and ch.permissions_for(member.guild.default_role).send_messages is not False
+                    ]
+                    await self._trigger_antiraid_alert(
+                        member.guild,
+                        f"За 30 секунд зашло {len(self._recent_new_joins)} новых аккаунтов (моложе 7 дней).",
+                        public_chs,
+                        slowmode_sec=15,
+                    )
+        except Exception:
+            pass
 
         log_ch = self.get_log_channel(member.guild)
         if not log_ch:
