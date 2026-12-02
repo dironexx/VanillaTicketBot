@@ -2633,162 +2633,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         view.add_item(ui.Button(label="Скачать файл скина (.png)", url=download_url, style=discord.ButtonStyle.link))
         await ctx.send(embed=embed, view=view)
 
-    # --- КОМАНДА /alts ИЛИ !alts (ТВИНКИ И МУЛЬТИАККАУНТЫ) ---
-    @commands.hybrid_command(
-        name="alts",
-        aliases=["альты", "твинки", "мультиаккаунты", "мульты", "alt"],
-        description="Поиск мультиаккаунтов и твинков игрока по IP адресам",
-    )
-    @app_commands.describe(target="Никнейм игрока или IP адрес (например: !alts Steve или !alts 194.x.x.x)")
-    async def alts_cmd(self, ctx: commands.Context, *, target: str):
-        if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только администрации и модерации.", ephemeral=True)
-
-        if ctx.interaction:
-            await ctx.defer()
-
-        clean_target = target.strip()
-
-        # Проверка, не введён ли IP адрес
-        is_ip_search = False
-        parts = clean_target.split(".")
-        if len(parts) == 4 and all(p.isdigit() for p in parts):
-            is_ip_search = True
-        elif clean_target.lower().startswith("ip "):
-            is_ip_search = True
-            clean_target = clean_target[3:].strip()
-
-        if is_ip_search:
-            alts_on_ip = self.db.get_alts_by_ip(clean_target)
-            if not alts_on_ip:
-                embed = discord.Embed(
-                    title=f"Поиск по IP: {clean_target}",
-                    description="С этого IP адреса не зафиксировано входов.",
-                    color=Colors.DARK,
-                )
-                return await ctx.send(embed=embed)
-
-            # Баны отключены
-            banned_map = {}
-
-            has_banned_on_ip = len(banned_map) > 0
-            lines = []
-            for i, a in enumerate(alts_on_ip, 1):
-                p_name = a["player_name"]
-                is_on = any(p.lower() == p_name.lower() for p in self.mc_players)
-                b_info = banned_map.get(p_name.lower())
-                if b_info:
-                    status_tag = "`[Забанен]`"
-                    ban_text = f" — «{b_info.get('reason', 'Бан')}» ({b_info.get('duration', 'Навсегда')})"
-                elif is_on:
-                    status_tag = "`[Онлайн]`"
-                    ban_text = ""
-                else:
-                    status_tag = "`[Оффлайн]`"
-                    ban_text = ""
-                lines.append(f"**{i}.** `{p_name}` {status_tag}{ban_text} — *{a['last_seen']}*")
-
-            desc = f"Найдено аккаунтов: **{len(alts_on_ip)}**\n\n"
-            if has_banned_on_ip:
-                desc += "Найдено совпадение с заблокированным аккаунтом (возможен обход бана).\n\n"
-            desc += "\n".join(lines[:25])
-
-            embed = discord.Embed(
-                title=f"Аккаунты на IP: `{clean_target}`",
-                description=desc,
-                color=Colors.RED if has_banned_on_ip else (Colors.YELLOW if len(alts_on_ip) > 1 else Colors.GREEN),
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed.set_footer(text="Vanilla Land • Модерация")
-            return await ctx.send(embed=embed)
-
-        # Поиск по имени игрока
-        data = self.db.get_player_alts(clean_target)
-        known_ips = data["ips"]
-        alts = data["alts"]
-
-        avatar_url = get_skin_avatar_url(clean_target, None, self.db)
-
-        if not known_ips:
-            embed = discord.Embed(
-                title=f"Твинки • {clean_target}",
-                description=f"Для игрока **{clean_target}** пока нет сохранённых IP-адресов в базе.",
-                color=Colors.DARK,
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed.set_thumbnail(url=avatar_url)
-            embed.set_footer(text="Vanilla Land • Модерация")
-            return await ctx.send(embed=embed)
-
-        # Баны отключены
-        banned_map = {}
-
-        target_banned = clean_target.lower() in banned_map
-        has_banned_alts = any(k != clean_target.lower() for k in banned_map.keys())
-
-        embed = discord.Embed(
-            title=f"Твинки игрока • {clean_target}",
-            color=Colors.RED if (target_banned or has_banned_alts) else (Colors.YELLOW if alts else Colors.GREEN),
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.set_thumbnail(url=avatar_url)
-
-        if target_banned:
-            b_info = banned_map[clean_target.lower()]
-            embed.description = (
-                f"**Основной аккаунт забанен в LiteBans:**\n"
-                f"• Причина: «{b_info.get('reason', 'Нарушение правил')}»\n"
-                f"• Срок: `{b_info.get('duration', 'Навсегда')}`\n"
-            )
-        elif has_banned_alts:
-            banned_alt_nicks = [banned_map[k].get("player", k) for k in banned_map if k != clean_target.lower()]
-            embed.description = f"**Обнаружен забаненный аккаунт на IP:** {', '.join(banned_alt_nicks)}\n"
-
-        # Список известных IP
-        masked_ips = []
-        for ip_addr in known_ips[:5]:
-            masked_ips.append(f"`{ip_addr}`")
-        if len(known_ips) > 5:
-            masked_ips.append(f"*+ ещё {len(known_ips) - 5}*")
-        embed.add_field(
-            name=f"Известные IP ({len(known_ips)})",
-            value=", ".join(masked_ips) if masked_ips else "нет данных",
-            inline=False,
-        )
-
-        if not alts:
-            embed.add_field(
-                name="Результат",
-                value="Твинков не обнаружено.",
-                inline=False,
-            )
-        else:
-            alt_lines = []
-            for i, alt in enumerate(alts[:15], 1):
-                alt_name = alt["player_name"]
-                is_on = any(p.lower() == alt_name.lower() for p in self.mc_players)
-                on_tag = "[В сети]" if is_on else "[Не в сети]"
-                shared_str = ", ".join(f"`{ip}`" for ip in alt["shared_ips"][:2])
-                if len(alt["shared_ips"]) > 2:
-                    shared_str += f" *(+{len(alt['shared_ips']) - 2})*"
-
-                alt_ban = banned_map.get(alt_name.lower())
-                ban_badge = f"\n   ↳ LiteBans: «{alt_ban.get('reason', 'Бан')}» ({alt_ban.get('duration', 'Навсегда')})" if alt_ban else ""
-
-                alt_lines.append(
-                    f"**{i}.** `{alt_name}` {on_tag}{ban_badge}\n"
-                    f"   ↳ Общий IP: {shared_str} • Вход: *{alt['last_seen']}*"
-                )
-
-            embed.add_field(
-                name=f"Мультиаккаунты ({len(alts)})",
-                value="\n".join(alt_lines),
-                inline=False,
-            )
-
-        embed.set_footer(text="Vanilla Land • Модерация")
-        await ctx.send(embed=embed)
-
     # --- КОМАНДА /top ИЛИ !top (РЕКОРДЫ И ЛИДЕРЫ СЕРВЕРА) ---
     @commands.hybrid_command(
         name="top",
@@ -3215,14 +3059,29 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not ok:
             return await ctx.send(err_msg, ephemeral=True)
 
-        desc = f"• **Цель:** `{clean_target}`\n• **Команда:** `{full_cmd}`"
+        is_unpunish = mc_cmd in ("unban", "unbanip", "unmute", "unmuteip")
+        is_mute = mc_cmd in ("mute", "muteip")
+        embed_color = Colors.GREEN if is_unpunish else (Colors.YELLOW if is_mute else Colors.RED)
+        is_ip = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", clean_target)) or ":" in clean_target
+
+        fields = [
+            ("IP-адрес" if is_ip else "Игрок", f"`{clean_target}`", True),
+            ("Снял" if is_unpunish else "Выдал", ctx.author.mention, True),
+        ]
         if clean_args:
-            desc += f"\n• **Параметры / причина:** {clean_args}"
+            fields.append(("Комментарий" if is_unpunish else "Срок и причина", clean_args, False))
+
+        guild_icon = ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None
+        thumb_url = None if is_ip else get_skin_avatar_url(clean_target, None, self.db)
+
         embed = AG.embed(
             title=action_title,
-            description=desc,
-            color=Colors.INDIGO,
-            footer=f"Исполнил: {ctx.author.name}",
+            description=f"Команда отправлена на прокси: `{full_cmd}`",
+            color=embed_color,
+            fields=fields,
+            thumbnail=thumb_url,
+            footer="Vanilla Land • Прокси-модерация",
+            footer_icon=guild_icon,
         )
         await ctx.send(embed=embed)
 
@@ -3343,7 +3202,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed = AG.embed(
             title="Состояние серверов",
             description="\n\n".join(lines),
-            color=Colors.BLUE,
+            color=Colors.PRIMARY,
             footer=f"Онлайн: {up_count}/{len(nodes)} • Общая RAM: {_fmt_size(total_mem_mb)}",
         )
         await ctx.send(embed=embed)

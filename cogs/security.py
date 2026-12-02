@@ -2362,66 +2362,6 @@ class SecurityCog(commands.Cog, name="Безопасность"):
         await ctx.send("Неизвестное действие. Используйте `list`, `add` или `remove`.", ephemeral=True)
 
 # --- ИДЕЯ 7: WHOIS И IP_HISTORY ---
-    @commands.hybrid_command(
-        name="whois",
-        aliases=["хуис", "профиль_игрока", "ip_history", "досье"],
-        description="Полная сетевая карта игрока: IP, история входов, привязка и твинки",
-    )
-    @app_commands.describe(player_name="Никнейм игрока в Minecraft")
-    async def whois_cmd(self, ctx: commands.Context, player_name: str):
-        if not is_tech_admin_or_owner(ctx):
-            return await ctx.send("Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
-
-        if not self.db:
-            return await ctx.send("База данных недоступна.", ephemeral=True)
-
-        p_name = player_name.strip()
-        if ctx.interaction:
-            await ctx.defer()
-
-        ips = await asyncio.to_thread(self.db.get_player_ips, p_name, 10)
-        alts = await asyncio.to_thread(self.db.find_alts_by_ip, p_name)
-
-        bridge_cog = get_bridge_cog(self.bot)
-        banned_map = {}
-
-        online_set = {p.lower() for p in getattr(bridge_cog, "mc_players", [])} if bridge_cog else set()
-        alt_formatted = []
-        for a in alts:
-            a_name = a["player_name"] if isinstance(a, dict) else str(a)
-            if a_name.lower() in banned_map:
-                b_info = banned_map[a_name.lower()]
-                alt_formatted.append(f"`{a_name}` `[Забанен]` («{b_info.get('reason', 'Бан')}»)")
-            elif a_name.lower() in online_set:
-                alt_formatted.append(f"`{a_name}` `[Онлайн]`")
-            else:
-                alt_formatted.append(f"`{a_name}` `[Оффлайн]`")
-
-        alts_str = ", ".join(alt_formatted) if alt_formatted else "нет"
-        ip_list_str = "\n".join([f"• `{ip_info['ip']}` ({ip_info['last_seen']})" for ip_info in ips]) if ips else "нет данных"
-
-        target_banned = p_name.lower() in banned_map
-        has_banned_alts = any(k != p_name.lower() for k in banned_map.keys())
-
-        embed = discord.Embed(
-            title=f"Досье • {p_name}",
-            color=Colors.RED if (target_banned or has_banned_alts) else Colors.BLUE,
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.set_thumbnail(url=f"https://mc-heads.net/avatar/{p_name}/128.png")
-
-        if target_banned:
-            b_info = banned_map[p_name.lower()]
-            embed.description = f"**Игрок забанен в LiteBans:**\n• Причина: «{b_info.get('reason', 'Бан')}»\n• Срок: {b_info.get('duration', 'Навсегда')}"
-        elif has_banned_alts:
-            banned_alt_nicks = [banned_map[k].get("player", k) for k in banned_map if k != p_name.lower()]
-            embed.description = f"**Забаненный твинк на IP:** {', '.join(banned_alt_nicks)}"
-
-        embed.add_field(name=f"Связанные твинки ({len(alts)})", value=alts_str, inline=False)
-        embed.add_field(name="История IP-адресов", value=ip_list_str, inline=False)
-        embed.set_footer(text=f"Vanilla Land • Security Guard • {get_msk_now_str()}")
-        await ctx.send(embed=embed)
-
     # --- ИДЕЯ 8: CHAT SEARCH ---
     @commands.hybrid_command(
         name="chat_search",

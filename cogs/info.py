@@ -315,8 +315,6 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
         value=(
             "• `!maintenance [on/off/таймер]` (`!техработы`) — Управление техработами сервера\n"
             "• `!bc <текст>` (`!бц`, `!announce`) — Цветное объявление на сервер Minecraft\n"
-            "• `/whois <ник>` — Полное досье игрока (IP, сеть, привязка, статистика)\n"
-            "• `!alts <ник/IP>` — Поиск мультиаккаунтов по совпадению IP\n"
             "• `!invsee <ник>` — Просмотр инвентаря онлайн-игрока\n"
             "• `!endersee <ник>` — Просмотр эндер-сундука\n"
             "• `!chunks` — Диагностика нагрузки чанков и мобов\n"
@@ -516,7 +514,6 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
                 "• `!munmute <ник>` / `!munmuteip <ник/IP>` — Размут на прокси\n"
                 "• `!maintenance [on/off/таймер]` (`!техработы`) — Режим техработ\n"
                 "• `!bc <текст>` (`!announce`) — Объявление в чат Minecraft\n"
-                "• `/whois <ник>` / `!alts <ник/IP>` — Проверка игрока и твинков\n"
                 "• `!invsee <ник>` / `!endersee <ник>` / `!chunks` — Инвентари и чанки\n"
                 "• `/nodes` (`!ноды`) — Статус и нагрузка контейнеров Pterodactyl"
             ),
@@ -566,7 +563,7 @@ class ModHelpSelect(discord.ui.Select):
             discord.SelectOption(label="Обзор разделов", value="overview", description="Общая памятка для персонала"),
             discord.SelectOption(label="Модерация чата и голоса", value="chat", description="!mute, !ban, !kick, !clear, !sync_mute_role"),
             discord.SelectOption(label="Тикеты и поддержка", value="tickets", description="!history, /user_tickets, !ticket_ping_role"),
-            discord.SelectOption(label="Minecraft и прокси", value="mc", description="!mban, !mmute, /whois, !invsee, /nodes"),
+            discord.SelectOption(label="Minecraft и прокси", value="mc", description="!mban, !mmute, !invsee, !endersee, /nodes"),
             discord.SelectOption(label="Безопасность и автопосты", value="security", description="/healthcheck, !automod, !пост, /panic_whitelist"),
         ]
         super().__init__(placeholder="Выберите раздел персонала...", min_values=1, max_values=1, options=options)

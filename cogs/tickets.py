@@ -1889,20 +1889,6 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         await ctx.send(embed=view.build_embed(), view=view, ephemeral=True)
 
     @commands.hybrid_command(
-        name="suspect",
-        aliases=["подозреваемый", "проверить_игрока", "check_player", "suspect_check"],
-        description="Оперативное досье игрока (твинки, IP, баны, статистика) для персонала",
-    )
-    @app_commands.describe(player_name="Никнейм игрока для проверки")
-    async def suspect_cmd(self, ctx: commands.Context, player_name: str):
-        if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
-        if ctx.interaction:
-            await ctx.defer(ephemeral=True)
-        embed = build_suspect_embed(self.bot, self.db, player_name.strip())
-        await ctx.send(embed=embed, ephemeral=True)
-
-    @commands.hybrid_command(
         name="ticket_history",
         aliases=["история_тикетов", "тикеты_история"],
         description="Показать историю последних обращений (тикет, пользователь, статус, дата)",
