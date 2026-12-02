@@ -186,6 +186,9 @@ async def setup_unverified_channel_permissions(guild: discord.Guild, unverified_
 
 
 
+MUTE_ROLE_NAMES = ("мут", "мьют", "muted", "mute", "заглушен", "ограниченный")
+
+
 def get_mute_role(guild: discord.Guild, db: Optional[DatabaseManager] = None) -> Optional[discord.Role]:
     """Возвращает роль мута: база данных -> Config -> поиск по имени"""
     if not guild:
@@ -202,11 +205,35 @@ def get_mute_role(guild: discord.Guild, db: Optional[DatabaseManager] = None) ->
             return r
     for role in guild.roles:
         name_lower = role.name.lower().strip()
-        if name_lower in ("мут", "мьют", "muted", "mute", "заглушен"):
+        if name_lower in MUTE_ROLE_NAMES:
             if db:
                 db.set_setting("mute_role_id", str(role.id))
             return role
     return None
+
+
+def get_all_mute_roles(guild: discord.Guild, db: Optional[DatabaseManager] = None) -> list[discord.Role]:
+    """Возвращает все возможные роли мута на сервере (БД, Config и известные имена)."""
+    if not guild:
+        return []
+    found: list[discord.Role] = []
+    seen_ids: set[int] = set()
+
+    def _add(r: Optional[discord.Role]) -> None:
+        if r and r.id not in seen_ids:
+            seen_ids.add(r.id)
+            found.append(r)
+
+    if db:
+        saved = db.get_setting("mute_role_id")
+        if saved and str(saved).isdigit() and int(saved) != 0:
+            _add(guild.get_role(int(saved)))
+    if Config.MUTE_ROLE_ID:
+        _add(guild.get_role(Config.MUTE_ROLE_ID))
+    for role in guild.roles:
+        if role.name.lower().strip() in MUTE_ROLE_NAMES:
+            _add(role)
+    return found
 
 
 async def grant_verified_role(member: discord.Member, guild: discord.Guild, db: Optional[DatabaseManager], interaction: discord.Interaction):
@@ -805,7 +832,7 @@ class VerificationCog(commands.Cog, name="Верификация"):
         if is_enable:
             if not reason or not reason.strip():
                 return await ctx.send(
-                    "❌ **Ошибка:** При включении локдауна **обязательно** укажите причину!\n"
+                    "**Ошибка:** При включении локдауна **обязательно** укажите причину!\n"
                     "Пример: `/verification_lockdown action:Включить reason:Рейд ботов. Вход временно закрыт.`",
                     ephemeral=True,
                 )
@@ -834,7 +861,7 @@ class VerificationCog(commands.Cog, name="Верификация"):
             db.set_setting("verification_lockdown_reason", "")
             from database import get_msk_now_str
             embed = discord.Embed(
-                title="✅ Локдаун верификации ВЫКЛЮЧЕН",
+                title="Локдаун верификации ВЫКЛЮЧЕН",
                 description=(
                     "**Верификация новых участников возобновлена в штатном режиме.**\n"
                     f"**Снял ограничение:** {ctx.author.mention}\n"

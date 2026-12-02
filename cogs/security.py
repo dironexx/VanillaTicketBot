@@ -224,7 +224,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
         match = re.search(r"(\d{17,20})", raw)
         if raw and not match:
             return await interaction.response.send_message(
-                "❌ Не удалось распознать ID канала. Укажите ID (17-20 цифр) или упоминание канала.",
+                "Не удалось распознать ID канала. Укажите ID (17-20 цифр) или упоминание канала.",
                 ephemeral=True,
             )
 
@@ -241,7 +241,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
 
             if not ch or not hasattr(ch, "send"):
                 return await interaction.response.send_message(
-                    f"❌ Бот не имеет доступа к каналу с ID `{new_cid}` или этот канал не поддерживает текстовые сообщения.",
+                    f"Бот не имеет доступа к каналу с ID `{new_cid}` или этот канал не поддерживает текстовые сообщения.",
                     ephemeral=True,
                 )
 
@@ -250,7 +250,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
                 perms = ch.permissions_for(guild.me)
                 if not (perms.view_channel and perms.send_messages and perms.embed_links):
                     return await interaction.response.send_message(
-                        f"⚠️ У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в канале {ch.mention}!\n"
+                        f"У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в канале {ch.mention}!\n"
                         f"Пожалуйста, выдайте боту эти права в настройках канала и повторите попытку.",
                         ephemeral=True,
                     )
@@ -261,7 +261,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
             # Отправляем тестовый алерт в выбранный канал
             try:
                 test_embed = discord.Embed(
-                    title="🛡️ Канал оповещений безопасности подключен",
+                    title="Канал оповещений безопасности подключен",
                     description=(
                         f"**Статус:** Канал успешно настроен и проверен.\n"
                         f"**Инициатор:** {interaction.user.mention}\n"
@@ -275,7 +275,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
                 await ch.send(embed=test_embed)
             except Exception as e:
                 return await interaction.response.send_message(
-                    f"⚠️ Канал сохранён, но не удалось отправить тестовое сообщение: `{e}`",
+                    f"Канал сохранён, но не удалось отправить тестовое сообщение: `{e}`",
                     ephemeral=True,
                 )
 
@@ -288,7 +288,7 @@ class AltsChannelModal(ui.Modal, title="Ввод канала оповещени
                     pass
 
             await interaction.response.send_message(
-                f"✅ Канал оповещений безопасности успешно установлен на {ch.mention} (`{new_cid}`)!\n"
+                f"Канал оповещений безопасности успешно установлен на {ch.mention} (`{new_cid}`)!\n"
                 f"Тестовое сообщение доставлено в канал.",
                 ephemeral=True,
             )
@@ -324,7 +324,7 @@ class AltsQuickWhoisModal(ui.Modal, title="Быстрый поиск аккау�
     async def on_submit(self, interaction: discord.Interaction):
         query = self.query_input.value.strip()
         if not self.db:
-            return await interaction.response.send_message("❌ База данных не подключена.", ephemeral=True)
+            return await interaction.response.send_message("База данных не подключена.", ephemeral=True)
 
         await interaction.response.defer(ephemeral=True)
 
@@ -459,7 +459,7 @@ class AltsChannelConfigView(ui.View):
             perms = ch.permissions_for(guild.me)
             if not (perms.view_channel and perms.send_messages and perms.embed_links):
                 return await interaction.response.send_message(
-                    f"⚠️ У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в канале {ch.mention}!\n"
+                    f"У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в канале {ch.mention}!\n"
                     f"Выдайте боту права и попробуйте снова.",
                     ephemeral=True,
                 )
@@ -469,7 +469,7 @@ class AltsChannelConfigView(ui.View):
 
         try:
             test_embed = discord.Embed(
-                title="🛡️ Канал оповещений безопасности подключен",
+                title="Канал оповещений безопасности подключен",
                 description=(
                     f"**Статус:** Канал успешно настроен и проверен.\n"
                     f"**Инициатор:** {interaction.user.mention}\n"
@@ -489,7 +489,7 @@ class AltsChannelConfigView(ui.View):
             self.panel_view._sync_buttons()
 
         await interaction.response.send_message(
-            f"✅ Канал оповещений об обходе банов установлен на {ch.mention} (`{ch.id}`)!\n{test_status}",
+            f"Канал оповещений об обходе банов установлен на {ch.mention} (`{ch.id}`)!\n{test_status}",
             ephemeral=True,
         )
 
@@ -500,13 +500,13 @@ class AltsChannelConfigView(ui.View):
 
         if not target_ch:
             return await interaction.response.send_message(
-                "❌ Не удалось определить канал для отправки алертов! Проверьте настройки каналов или выберите канал в меню выше.",
+                "Не удалось определить канал для отправки алертов! Проверьте настройки каналов или выберите канал в меню выше.",
                 ephemeral=True,
             )
 
         try:
             test_embed = discord.Embed(
-                title="🛡️ Тест канала алертов безопасности",
+                title="Тест канала алертов безопасности",
                 description=(
                     f"**Статус:** Канал проверен и полностью готов к работе!\n"
                     f"**Канал доставки:** {target_ch.mention} (`{getattr(target_ch, 'id', 'N/A')}`)\n"
@@ -520,12 +520,12 @@ class AltsChannelConfigView(ui.View):
             test_embed.set_footer(text="Vanilla Land • Security Guard Test")
             await target_ch.send(embed=test_embed)
             await interaction.response.send_message(
-                f"✅ Тестовый алерт успешно доставлен в {target_ch.mention}!",
+                f"Тестовый алерт успешно доставлен в {target_ch.mention}!",
                 ephemeral=True,
             )
         except Exception as e:
             await interaction.response.send_message(
-                f"❌ Ошибка отправки в {target_ch.mention}: `{e}`\n"
+                f"Ошибка отправки в {target_ch.mention}: `{e}`\n"
                 f"Убедитесь, что у роли бота есть права **Просматривать канал**, **Отправлять сообщения** и **Встраивать ссылки**.",
                 ephemeral=True,
             )
@@ -571,7 +571,7 @@ class AltsWhitelistModal(ui.Modal, title="Добавить в белый спи�
         target = self.target_input.value.strip()
         reason = self.reason_input.value.strip() or "Исключение безопасности"
         if not target:
-            return await interaction.response.send_message("❌ Укажите ник или IP.", ephemeral=True)
+            return await interaction.response.send_message("Укажите ник или IP.", ephemeral=True)
 
         is_ip = bool(re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", target))
         target_type = "ip" if is_ip else "player"
@@ -589,7 +589,7 @@ class AltsWhitelistModal(ui.Modal, title="Добавить в белый спи�
             await self.whitelist_view.refresh(interaction)
         else:
             await interaction.response.send_message(
-                f"✅ **{target}** ({target_type}) успешно добавлен в белый список!\n**Причина:** {reason}",
+                f"**{target}** ({target_type}) успешно добавлен в белый список!\n**Причина:** {reason}",
                 ephemeral=True,
             )
 
@@ -649,7 +649,7 @@ class AltsWhitelistView(ui.View):
             desc = f"**Всего исключений в базе:** {len(wl)}\n\n" + "\n".join(wl_lines)
 
         embed = discord.Embed(
-            title="🛡️ Белый список исключений безопасности",
+            title="Белый список исключений безопасности",
             description=desc + "\n\n*Игроки и IP из этого списка игнорируются автокиком и автобаном при мультиаккаунтах и проверках.*",
             color=Colors.BLUE,
             timestamp=datetime.now(timezone.utc),
@@ -836,22 +836,22 @@ class AltsPanelControlView(ui.View):
             "**Текущие параметры защиты:**\n\n"
             f"🎯 **Механизм детекта:** `Точный IP адрес`\n"
             f"⚙️ **Режим реакции:** `{mode_desc}`\n"
-            f"📢 **Фильтрация алертов:** `{'Только при наличии бана' if only_bans else 'Все совпадения IP'}`\n"
+            f"**Фильтрация алертов:** `{'Только при наличии бана' if only_bans else 'Все совпадения IP'}`\n"
             f"👥 **Лимит одновременных входов:** `{max_ip} акк. с одного IP`\n"
             f"🌐 **Проверка VPN / Прокси:** `{'Включена' if vpn else 'Выключена'}`\n"
-            f"📢 **Канал оповещений:** {ch_str}\n\n"
+            f"**Канал оповещений:** {ch_str}\n\n"
             "**Сводка базы данных и LiteBans:**\n"
             f"🔗 **LiteBans:** `Прямая сверка ({'{history}'} и {'{bans}'})`\n"
             f"💾 **Уникальных IP в базе:** `{tracked_ips}`\n"
             f"👤 **Игроков под наблюдением:** `{tracked_players}`\n"
             f"🟢 **Текущий онлайн Minecraft:** `{online_count}`\n"
-            f"🛡️ **Исключений в белом списке:** `{wl_count}`\n"
-            f"📜 **Зафиксировано инцидентов:** `{inc_count}`\n\n"
+            f"**Исключений в белом списке:** `{wl_count}`\n"
+            f"**Зафиксировано инцидентов:** `{inc_count}`\n\n"
             "*Все оповещения содержат настоящую причину из LiteBans, ник забаненного аккаунта, срок и кнопки действий для модерации.*"
         )
 
         embed = discord.Embed(
-            title="🛡️ Управление безопасностью • Защита от твинков и обхода банов",
+            title="Управление безопасностью • Защита от твинков и обхода банов",
             description=desc,
             color=Colors.DARK,
             timestamp=datetime.now(timezone.utc),
@@ -862,7 +862,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Режим: Алерт", style=discord.ButtonStyle.primary, custom_id="btn_alts_mode", row=0)
     async def btn_mode(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         cur = self.db.get_setting("alts_protection_mode", "alert").lower() if self.db else "alert"
         next_mode = {"alert": "autokick", "autokick": "autoban", "autoban": "alert"}.get(cur, "alert")
         if self.db:
@@ -873,7 +873,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Алерты: Только баны", style=discord.ButtonStyle.success, custom_id="btn_alts_only_bans", row=0)
     async def btn_only_bans(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         cur = (self.db.get_setting("alts_alert_only_bans", "true").lower() == "true") if self.db else True
         if self.db:
             self.db.set_setting("alts_alert_only_bans", "false" if cur else "true")
@@ -883,7 +883,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Лимит IP: 2", style=discord.ButtonStyle.secondary, custom_id="btn_alts_max_ip", row=0)
     async def btn_max_ip(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         cur = int(self.db.get_setting("alts_max_per_ip", "2") or 2) if self.db else 2
         next_map = {1: 2, 2: 3, 3: 4, 4: 5, 5: 1}
         new_val = next_map.get(cur, 2)
@@ -895,7 +895,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="VPN чек: ВКЛ", style=discord.ButtonStyle.success, custom_id="btn_alts_vpn", row=1)
     async def btn_vpn(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         cur = (self.db.get_setting("alts_vpn_check", "true").lower() == "true") if self.db else True
         if self.db:
             self.db.set_setting("alts_vpn_check", "false" if cur else "true")
@@ -905,7 +905,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Настроить канал", style=discord.ButtonStyle.primary, emoji="📢", custom_id="btn_alts_channel", row=1)
     async def btn_channel(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         view = AltsChannelConfigView(self.db, self.bot, self)
         cur_id = self.db.get_setting("alts_alert_channel_id", "") if self.db else ""
         ch_text = f"<#{cur_id}> (`{cur_id}`)" if cur_id and cur_id.isdigit() else "*автоопределение из системных логов*"
@@ -917,7 +917,7 @@ class AltsPanelControlView(ui.View):
             "• Нажмите **«Сбросить по умолчанию»** для отмены кастомного канала"
         )
         embed = discord.Embed(
-            title="📢 Настройка канала оповещений об обходе банов",
+            title="Настройка канала оповещений об обходе банов",
             description=desc_ch,
             color=Colors.BLUE,
         )
@@ -927,20 +927,20 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Whois (Поиск)", style=discord.ButtonStyle.secondary, emoji="🔎", custom_id="btn_alts_whois", row=1)
     async def btn_quick_whois(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         await interaction.response.send_modal(AltsQuickWhoisModal(self.db, self.bot))
 
     @ui.button(label="Вид карточек", style=discord.ButtonStyle.secondary, emoji="⚙️", custom_id="btn_alts_card_settings", row=1)
     async def btn_card_settings(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         view = AltsDisplaySettingsView(self.db, self)
         await interaction.response.send_message(embed=view.get_embed(), view=view, ephemeral=True)
 
     @ui.button(label="Сканировать онлайн", style=discord.ButtonStyle.primary, emoji="🔍", custom_id="btn_alts_scan_online", row=2)
     async def btn_scan_online(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
 
         await interaction.response.defer(ephemeral=True)
         bridge_cog = get_bridge_cog(self.bot)
@@ -980,7 +980,7 @@ class AltsPanelControlView(ui.View):
 
                 if banned_alts:
                     banned_evasion_count += 1
-                    lines.append(f"🚨 **`{p_name}`** (IP: `{p_ip}`): **ОБХОД БАНА!**")
+                    lines.append(f"**`{p_name}`** (IP: `{p_ip}`): **ОБХОД БАНА!**")
                     for b in banned_alts:
                         b_nick = b.get("player", "Твинк")
                         b_reason = b.get("reason", "Нарушение правил")
@@ -992,18 +992,18 @@ class AltsPanelControlView(ui.View):
                     lines.append(f"• **`{p_name}`** (IP: `{p_ip}`): твинки ({len(clean_alts)}) — {', '.join(f'`{n}`' for n in clean_alts[:5])}")
 
             if banned_evasion_count == 0 and alts_clean_count == 0:
-                lines.append(f"✅ Все онлайн-игроки ({total_online}) чисты: активных банов в LiteBans и совпадений по IP не обнаружено.")
+                lines.append(f"Все онлайн-игроки ({total_online}) чисты: активных банов в LiteBans и совпадений по IP не обнаружено.")
             else:
                 summary = []
                 if banned_evasion_count > 0:
-                    summary.append(f"🚨 Игроков с забаненными твинками: **{banned_evasion_count}**")
+                    summary.append(f"Игроков с забаненными твинками: **{banned_evasion_count}**")
                 if alts_clean_count > 0:
                     summary.append(f"👥 Игроков с чистыми твинками: **{alts_clean_count}**")
                 lines.append("\n" + " | ".join(summary))
 
             embed_color = Colors.RED if banned_evasion_count > 0 else (Colors.GOLD if alts_clean_count > 0 else Colors.GREEN)
             embed = discord.Embed(
-                title="🛡️ Экспресс-сканирование онлайна и банов LiteBans",
+                title="Экспресс-сканирование онлайна и банов LiteBans",
                 description="\n".join(lines[:25]),
                 color=embed_color,
                 timestamp=datetime.now(timezone.utc)
@@ -1041,12 +1041,12 @@ class AltsPanelControlView(ui.View):
                 flagged_count += 1
 
         if flagged_count == 0:
-            lines.append("✅ Ни у одного из онлайн-игроков не обнаружено подозрительных совпадений по IP.")
+            lines.append("Ни у одного из онлайн-игроков не обнаружено подозрительных совпадений по IP.")
         else:
-            lines.append(f"\n⚠️ Обнаружено игроков с твинками: **{flagged_count}** из **{len(online_players)}**.")
+            lines.append(f"\nОбнаружено игроков с твинками: **{flagged_count}** из **{len(online_players)}**.")
 
         embed = discord.Embed(
-            title="🛡️ Экспресс-сканирование онлайна",
+            title="Экспресс-сканирование онлайна",
             description="\n".join(lines[:25]),
             color=Colors.GOLD if flagged_count > 0 else Colors.GREEN,
             timestamp=datetime.now(timezone.utc)
@@ -1057,13 +1057,13 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="История алертов", style=discord.ButtonStyle.secondary, emoji="📜", custom_id="btn_alts_audit_log", row=2)
     async def btn_audit_log(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
 
         incidents = self.db.get_security_incidents(10) if self.db else []
         if not incidents:
             return await interaction.response.send_message("ℹ️ Журнал инцидентов пуст — нарушений не зафиксировано.", ephemeral=True)
 
-        lines = ["📜 **Последние 10 инцидентов безопасности:**\n"]
+        lines = ["**Последние 10 инцидентов безопасности:**\n"]
         for inc in incidents:
             t = inc.get("timestamp", "")
             p = inc.get("player", "N/A")
@@ -1073,7 +1073,7 @@ class AltsPanelControlView(ui.View):
             lines.append(f"`{t}` • **`{p}`** (`{ip}`) — *{typ}*\n└ {det}")
 
         embed = discord.Embed(
-            title="🛡️ Журнал инцидентов безопасности",
+            title="Журнал инцидентов безопасности",
             description="\n".join(lines),
             color=Colors.DARK,
             timestamp=datetime.now(timezone.utc),
@@ -1084,7 +1084,7 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Белый список", style=discord.ButtonStyle.secondary, emoji="🛡️", custom_id="btn_alts_whitelist", row=2)
     async def btn_whitelist(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
 
         wl = self.db.get_security_whitelist() if self.db else []
         if not wl:
@@ -1094,7 +1094,7 @@ class AltsPanelControlView(ui.View):
             desc = "**Текущие исключения:**\n" + "\n".join(wl_lines)
 
         discord.Embed(
-            title="🛡️ Белый список безопасности (Исключения)",
+            title="Белый список безопасности (Исключения)",
             description=desc + "\n\n*Игроки и IP из белого списка игнорируются автокиком и автобаном при мультиаккаунтах.*",
             color=Colors.BLUE,
         )
@@ -1104,12 +1104,12 @@ class AltsPanelControlView(ui.View):
     @ui.button(label="Тест канала", style=discord.ButtonStyle.success, emoji="🔔", custom_id="btn_alts_test_alert", row=2)
     async def btn_test_alert(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
 
         sec_cog = self.bot.get_cog("SecurityCog")
         target_ch = await sec_cog._get_alert_channel() if sec_cog else None
         if not target_ch:
-            return await interaction.response.send_message("❌ Не удалось найти канал для отправки алертов! Настройте канал кнопкой «Настроить канал».", ephemeral=True)
+            return await interaction.response.send_message("Не удалось найти канал для отправки алертов! Настройте канал кнопкой «Настроить канал».", ephemeral=True)
 
         try:
             now_msk = datetime.now(timezone(timedelta(hours=3))).strftime('%Y-%m-%d %H:%M:%S')
@@ -1121,21 +1121,21 @@ class AltsPanelControlView(ui.View):
                 f"*Уведомления об обходе банов в LiteBans и мультиаккаунтах будут приходить сюда.*"
             )
             test_embed = discord.Embed(
-                title="🛡️ Тестовое оповещение системы безопасности",
+                title="Тестовое оповещение системы безопасности",
                 description=desc_test,
                 color=Colors.GREEN,
                 timestamp=datetime.now(timezone.utc),
             )
             test_embed.set_footer(text="Vanilla Land • Security Guard Test")
             await target_ch.send(embed=test_embed)
-            await interaction.response.send_message(f"✅ Тестовый алерт успешно доставлен в {target_ch.mention}!", ephemeral=True)
+            await interaction.response.send_message(f"Тестовый алерт успешно доставлен в {target_ch.mention}!", ephemeral=True)
         except Exception as e:
-            await interaction.response.send_message(f"❌ Ошибка отправки в {target_ch.mention}: `{e}`", ephemeral=True)
+            await interaction.response.send_message(f"Ошибка отправки в {target_ch.mention}: `{e}`", ephemeral=True)
 
     @ui.button(label="Обновить", style=discord.ButtonStyle.secondary, emoji="🔄", custom_id="btn_alts_refresh", row=2)
     async def btn_refresh(self, interaction: discord.Interaction, button: ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self._check_perms(interaction.user):
-            return await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
         self._sync_buttons()
         await interaction.response.edit_message(embed=self.get_embed(), view=self)
 
@@ -1870,7 +1870,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                         f"*Игрок был автоматически исключен для предотвращения мультибокса.*"
                     )
                     embed = discord.Embed(
-                        title="⚠️ Превышен лимит подключений с одного IP",
+                        title="Превышен лимит подключений с одного IP",
                         description=desc_mb,
                         color=Colors.RED,
                         timestamp=datetime.now(timezone.utc),
@@ -2036,7 +2036,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             ])
 
             embed = discord.Embed(
-                title="🚨 Обнаружен возможный обход бана!",
+                title="Обнаружен возможный обход бана!",
                 description="\n".join(desc_parts),
                 color=Colors.RED,
                 timestamp=datetime.now(timezone.utc),
@@ -2058,7 +2058,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                         if fallback_ch.id != getattr(target_channel, "id", 0) and self._can_send_to(fallback_ch):
                             try:
                                 fb_msg = await fallback_ch.send(
-                                    content="⚠️ **Внимание персонала:** Основной канал алертов недоступен. Алерт перенаправлен сюда:",
+                                    content="**Внимание персонала:** Основной канал алертов недоступен. Алерт перенаправлен сюда:",
                                     embed=embed,
                                     view=view
                                 )
@@ -2188,12 +2188,12 @@ class SecurityCog(commands.Cog, name="Безопасность"):
     @app_commands.describe(channel="Текстовый канал для доставки оповещений безопасности (опционально)")
     async def alts_channel_cmd(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         if not is_tech_admin_or_owner(ctx):
-            return await ctx.send("❌ Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
+            return await ctx.send("Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
 
         if channel:
             if not self._can_send_to(channel):
                 return await ctx.send(
-                    f"⚠️ У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в {channel.mention}!\n"
+                    f"У бота нет прав **Просматривать канал**, **Отправлять сообщения** или **Встраивать ссылки** в {channel.mention}!\n"
                     f"Выдайте боту необходимые права и повторите попытку.",
                     ephemeral=True
                 )
@@ -2202,7 +2202,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             try:
                 now_str = datetime.now(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S")
                 test_embed = discord.Embed(
-                    title="🛡️ Канал оповещений безопасности подключен",
+                    title="Канал оповещений безопасности подключен",
                     description=(
                         f"**Статус:** Канал успешно настроен и проверен.\n"
                         f"**Инициатор:** {ctx.author.mention}\n"
@@ -2214,17 +2214,17 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                 )
                 test_embed.set_footer(text="Vanilla Land • Безопасность")
                 await channel.send(embed=test_embed)
-                test_note = "\n✅ Тестовое сообщение успешно отправлено в канал."
+                test_note = "\nТестовое сообщение успешно отправлено в канал."
             except Exception as e:
-                test_note = f"\n⚠️ Канал сохранён, но тестовое сообщение не доставлено: `{e}`"
+                test_note = f"\nКанал сохранён, но тестовое сообщение не доставлено: `{e}`"
 
-            return await ctx.send(f"✅ Канал оповещений об обходе банов установлен на {channel.mention} (`{channel.id}`).{test_note}", ephemeral=True)
+            return await ctx.send(f"Канал оповещений об обходе банов установлен на {channel.mention} (`{channel.id}`).{test_note}", ephemeral=True)
 
         view = AltsChannelConfigView(self.db, self.bot)
         cur_id = self.db.get_setting("alts_alert_channel_id", "") if self.db else ""
         ch_text = f"<#{cur_id}> (`{cur_id}`)" if cur_id and cur_id.isdigit() else "*автоопределение из системных логов*"
         embed = discord.Embed(
-            title="📢 Управление каналом оповещений безопасности",
+            title="Управление каналом оповещений безопасности",
             description=(
                 f"**Текущий канал:** {ch_text}\n\n"
                 "• Выберите нужный канал в выпадающем меню ниже\n"
@@ -2244,7 +2244,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
     )
     async def alts_scan_cmd(self, ctx: commands.Context):
         if not is_tech_admin_or_owner(ctx):
-            return await ctx.send("❌ Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
+            return await ctx.send("Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
 
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
@@ -2268,12 +2268,12 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                 flagged_count += 1
 
         if flagged_count == 0:
-            lines.append("✅ Ни у одного из онлайн-игроков не обнаружено подозрительных твинков.")
+            lines.append("Ни у одного из онлайн-игроков не обнаружено подозрительных твинков.")
         else:
-            lines.append(f"\n⚠️ Игроков с твинками: **{flagged_count}** из **{len(online_players)}**.")
+            lines.append(f"\nИгроков с твинками: **{flagged_count}** из **{len(online_players)}**.")
 
         embed = discord.Embed(
-            title="🛡️ Экспресс-сканирование онлайна",
+            title="Экспресс-сканирование онлайна",
             description="\n".join(lines[:25]),
             color=Colors.GOLD if flagged_count > 0 else Colors.GREEN,
             timestamp=datetime.now(timezone.utc)
@@ -2288,13 +2288,13 @@ class SecurityCog(commands.Cog, name="Безопасность"):
     )
     async def alts_history_cmd(self, ctx: commands.Context):
         if not is_tech_admin_or_owner(ctx):
-            return await ctx.send("❌ Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
+            return await ctx.send("Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
 
         incidents = await asyncio.to_thread(self.db.get_security_incidents, 15) if self.db else []
         if not incidents:
             return await ctx.send("ℹ️ Журнал инцидентов безопасности пуст.", ephemeral=True)
 
-        lines = ["📜 **Последние инциденты безопасности:**\n"]
+        lines = ["**Последние инциденты безопасности:**\n"]
         for inc in incidents:
             t = inc.get("timestamp", "")
             p = inc.get("player", "N/A")
@@ -2304,7 +2304,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             lines.append(f"`{t}` • **`{p}`** (`{ip}`) — *{typ}*\n└ {det}")
 
         embed = discord.Embed(
-            title="🛡️ Журнал инцидентов безопасности",
+            title="Журнал инцидентов безопасности",
             description="\n".join(lines[:20]),
             color=Colors.DARK,
             timestamp=datetime.now(timezone.utc),
@@ -2324,7 +2324,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
     )
     async def alts_whitelist_cmd(self, ctx: commands.Context, action: str = "list", target: Optional[str] = None, reason: Optional[str] = None):
         if not is_tech_admin_or_owner(ctx):
-            return await ctx.send("❌ Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
+            return await ctx.send("Эта команда доступна только технической администрации и модераторам.", ephemeral=True)
 
         act = action.lower().strip()
         if act == "list" or not target:
@@ -2333,7 +2333,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                 return await ctx.send("ℹ️ Белый список исключений безопасности пуст.", ephemeral=True)
             wl_lines = [f"• `{w['target']}` ({w['type']}) — *{w['reason'] or 'Без причины'}* (от {w['added_by']}, `{w['added_at']}`)" for w in wl]
             embed = discord.Embed(
-                title="🛡️ Белый список безопасности (Исключения)",
+                title="Белый список безопасности (Исключения)",
                 description="\n".join(wl_lines),
                 color=Colors.BLUE,
             )
@@ -2344,16 +2344,16 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             t_type = "ip" if is_ip else "player"
             if self.db:
                 self.db.add_security_whitelist(target.strip(), t_type, reason or "Исключение", ctx.author.name)
-            return await ctx.send(f"✅ **{target.strip()}** ({t_type}) успешно добавлен в белый список исключений безопасности!", ephemeral=True)
+            return await ctx.send(f"**{target.strip()}** ({t_type}) успешно добавлен в белый список исключений безопасности!", ephemeral=True)
 
         if act == "remove":
             if self.db:
                 removed = self.db.remove_security_whitelist(target.strip())
                 if removed:
-                    return await ctx.send(f"✅ **{target.strip()}** успешно удален из белого списка безопасности.", ephemeral=True)
-            return await ctx.send(f"❌ Запись **{target.strip()}** не найдена в белом списке.", ephemeral=True)
+                    return await ctx.send(f"**{target.strip()}** успешно удален из белого списка безопасности.", ephemeral=True)
+            return await ctx.send(f"Запись **{target.strip()}** не найдена в белом списке.", ephemeral=True)
 
-        await ctx.send("❌ Неизвестное действие. Используйте `list`, `add` или `remove`.", ephemeral=True)
+        await ctx.send("Неизвестное действие. Используйте `list`, `add` или `remove`.", ephemeral=True)
 
 # --- ИДЕЯ 7: WHOIS И IP_HISTORY ---
     @commands.hybrid_command(
@@ -2465,7 +2465,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
         is_on = state.lower().strip() in ("on", "вкл", "включить", "true", "1")
         bridge_cog = get_bridge_cog(self.bot)
         if not bridge_cog or not hasattr(bridge_cog, "broadcast_packet"):
-            return await ctx.send("❌ Ошибка: мост с Minecraft недоступен.", ephemeral=True)
+            return await ctx.send("Ошибка: мост с Minecraft недоступен.", ephemeral=True)
 
         cmd = "whitelist on" if is_on else "whitelist off"
         await bridge_cog.broadcast_packet({"type": "execute_console_command", "command": cmd})
@@ -2482,7 +2482,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             await bridge_cog.send_whitelist_status_announcement(is_on, safe_reason)
 
         embed = discord.Embed(
-            title="⚠️ Экстренный режим белого списка",
+            title="Экстренный режим белого списка",
             description=(
                 f"**Статус:** `{'ВКЛЮЧЕН (Вход ограничен только админами)' if is_on else 'ВЫКЛЮЧЕН (Вход открыт для всех)'}`\n"
                 f"**Причина:** `{reason}`\n"
@@ -2505,7 +2505,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             return await ctx.send("Команда доступна только технической администрации.", ephemeral=True)
 
         embed = discord.Embed(
-            title="📜 Правила сервера • Vanilla Land",
+            title="Правила сервера • Vanilla Land",
             description=(
                 "Добро пожаловать на ванильный сервер выживания **Vanilla Land**!\n"
                 "Играя на нашем сервере, вы автоматически соглашаетесь соблюдать установленные правила.\n\n"
@@ -2574,7 +2574,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
                     except Exception:
                         pass
         except Exception as e:
-            return await ctx.send(f"❌ Ошибка очистки: {e}", ephemeral=True)
+            return await ctx.send(f"Ошибка очистки: {e}", ephemeral=True)
 
         await ctx.send(f"🧹 Успешно удалено `{deleted}` файлов с обратными слэшами из корня хостинга!", ephemeral=True)
 

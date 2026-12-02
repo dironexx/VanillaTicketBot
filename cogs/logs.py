@@ -14,7 +14,7 @@ from discord.ext import commands
 from config import Config
 from database import DatabaseManager
 from design import AG, Colors
-from cogs.verification import get_mute_role
+from cogs.verification import get_mute_role, get_all_mute_roles
 
 logger = logging.getLogger("VanillaBot.Logs")
 
@@ -82,13 +82,16 @@ class AntiInviteActionView(ui.View):
                 member = await guild.fetch_member(self.target_id)
             except (discord.NotFound, discord.HTTPException):
                 member = None
-        mute_role = get_mute_role(guild, self.db)
+        mute_roles = [r for r in get_all_mute_roles(guild, self.db) if member and r in member.roles]
 
-        if member and mute_role and mute_role in member.roles:
+        if member and mute_roles:
             try:
-                await member.remove_roles(mute_role, reason=f"Размут (решение {interaction.user.name})")
-                if member.is_timed_out():
-                    await member.timeout(None)
+                await member.remove_roles(*mute_roles, reason=f"Размут (решение {interaction.user.name})")
+            except Exception:
+                pass
+        if member and member.is_timed_out():
+            try:
+                await member.timeout(None)
             except Exception:
                 pass
 

@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 from config import Config
 from database import DatabaseManager
 from design import AG, Colors
-from cogs.verification import get_mute_role
+from cogs.verification import get_mute_role, get_all_mute_roles
 
 logger = logging.getLogger("VanillaBot.Moderation")
 
@@ -122,21 +122,33 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 if not member:
                     try:
                         member = await guild.fetch_member(user_id)
-                    except (discord.NotFound, discord.HTTPException):
-                        member = None
+                    except discord.NotFound:
+                        await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
+                        continue
+                    except discord.HTTPException:
+                        continue
 
-                mute_role = get_mute_role(guild, self.db)
+                mute_roles = [r for r in get_all_mute_roles(guild, self.db) if r in member.roles]
+                should_delete = True
 
-                if member and mute_role and mute_role in member.roles:
+                if mute_roles:
                     try:
-                        await member.remove_roles(mute_role, reason="Время мута истекло")
-                        if member.is_timed_out():
-                            await member.timeout(None, reason="Время мута истекло")
+                        await member.remove_roles(*mute_roles, reason="Время мута истекло")
                         logger.info(f"Авто-размут: {member} ({user_id})")
-                    except Exception as e:
-                        logger.error(f"Ошибка авто-размута {user_id}: {e}")
+                    except discord.Forbidden as e:
+                        logger.error(f"Нет прав снять роль мута с {user_id}: {e}")
+                    except discord.HTTPException as e:
+                        logger.warning(f"Временный сбой авто-размута {user_id}, повторим позже: {e}")
+                        should_delete = False
 
-                await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
+                if member.is_timed_out():
+                    try:
+                        await member.timeout(None, reason="Время мута истекло")
+                    except discord.HTTPException:
+                        pass
+
+                if should_delete:
+                    await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
         except Exception as e:
             logger.error(f"Ошибка в auto_unmute_loop: {e}")
 
@@ -165,12 +177,17 @@ class ModerationCog(commands.Cog, name="Модерация"):
                         member = None
 
                 if member:
+                    failed_net = False
                     for vc in guild.voice_channels:
                         if member in vc.overwrites:
                             try:
                                 await vc.set_permissions(member, overwrite=None, reason="Время бана в войсе истекло")
-                            except Exception:
+                            except discord.Forbidden:
                                 pass
+                            except discord.HTTPException:
+                                failed_net = True
+                    if failed_net:
+                        continue
                 await asyncio.to_thread(self.db.delete_vc_ban, user_id, guild_id)
         except Exception as e:
             logger.error(f"Ошибка в auto_vc_unban_loop: {e}")
@@ -272,16 +289,17 @@ class ModerationCog(commands.Cog, name="Модерация"):
             return await ctx.send("Укажите пользователя для размута.", ephemeral=True)
 
         actual_reason = reason or "Не указана"
-        mute_role = get_mute_role(ctx.guild, self.db)
-        has_role = mute_role and mute_role in target.roles
+        mute_roles = get_all_mute_roles(ctx.guild, self.db)
+        roles_to_remove = [r for r in mute_roles if r in target.roles]
+        has_role = len(roles_to_remove) > 0
         is_in_db = self.db.is_user_muted(target.id, ctx.guild.id)
 
         if not has_role and not is_in_db and not target.is_timed_out():
             return await ctx.send(f"Пользователь {target.mention} не находится в муте.", ephemeral=True)
 
-        if mute_role and mute_role in target.roles:
+        if roles_to_remove:
             try:
-                await target.remove_roles(mute_role, reason=f"Размут от {ctx.author.name}: {actual_reason}")
+                await target.remove_roles(*roles_to_remove, reason=f"Размут от {ctx.author.name}: {actual_reason}")
             except discord.Forbidden:
                 return await ctx.send("У бота нет прав на снятие роли мута.", ephemeral=True)
 
@@ -335,6 +353,8 @@ class ModerationCog(commands.Cog, name="Модерация"):
             return await ctx.send("Вы не можете кикнуть себя.", ephemeral=True)
         if target.id == self.bot.user.id:
             return await ctx.send("Вы не можете кикнуть бота.", ephemeral=True)
+        if target.id == ctx.guild.owner_id:
+            return await ctx.send("Нельзя кикнуть владельца сервера.", ephemeral=True)
         if target.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
             return await ctx.send("Роль этого пользователя равна или выше вашей в иерархии.", ephemeral=True)
 
@@ -388,6 +408,8 @@ class ModerationCog(commands.Cog, name="Модерация"):
             return await ctx.send("Вы не можете забанить себя.", ephemeral=True)
         if user_id_to_ban == self.bot.user.id:
             return await ctx.send("Вы не можете забанить бота.", ephemeral=True)
+        if user_id_to_ban == ctx.guild.owner_id:
+            return await ctx.send("Нельзя забанить владельца сервера.", ephemeral=True)
 
         if member_to_ban and member_to_ban.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
             return await ctx.send("Роль этого пользователя равна или выше вашей в иерархии.", ephemeral=True)

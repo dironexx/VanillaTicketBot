@@ -1045,7 +1045,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 target_ch = self.get_events_channel() or self.bot.get_channel(Config.BRIDGE_CHANNEL_ID)
                 if target_ch and isinstance(target_ch, discord.TextChannel):
                     embed = discord.Embed(
-                        title="📢 Объявление сервера Minecraft",
+                        title="Объявление сервера Minecraft",
                         description=text,
                         color=Colors.YELLOW,
                         timestamp=datetime.now(timezone.utc),
@@ -1788,13 +1788,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             if channel:
                 self.db.set_setting("db_backup_channel_id", str(channel.id))
                 return await ctx.send(
-                    f"✅ Канал автоматических суточных бэкапов `tickets.db` установлен: {channel.mention}.",
+                    f"Канал автоматических суточных бэкапов `tickets.db` установлен: {channel.mention}.",
                     ephemeral=True,
                 )
             else:
                 self.db.set_setting("db_backup_channel_id", "")
                 return await ctx.send(
-                    "✅ Автоматическая отправка файла БД в Discord отключена (локальные копии в `backups/` сохраняются).",
+                    "Автоматическая отправка файла БД в Discord отключена (локальные копии в `backups/` сохраняются).",
                     ephemeral=True,
                 )
 
@@ -1805,11 +1805,11 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 new_p = await asyncio.to_thread(self.db.backup_db, None, 7, True)
                 backups = self.db.list_backups() if new_p else []
             if not backups:
-                return await ctx.send("❌ Не удалось найти или создать бэкап БД.", ephemeral=True)
+                return await ctx.send("Не удалось найти или создать бэкап БД.", ephemeral=True)
             latest = backups[0]
             if latest["size_bytes"] > 8 * 1024 * 1024:
                 return await ctx.send(
-                    f"⚠️ Файл `{latest['name']}` ({latest['size_bytes'] / (1024 * 1024):.1f} МБ) превышает лимит вложения Discord 8 МБ.",
+                    f"Файл `{latest['name']}` ({latest['size_bytes'] / (1024 * 1024):.1f} МБ) превышает лимит вложения Discord 8 МБ.",
                     ephemeral=True,
                 )
             return await ctx.send(
@@ -1837,7 +1837,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             lines.append(f"• `{b['name']}` — `{b['size_bytes'] / 1024:.1f} КБ` ({dt_str} МСК)")
 
         desc = (
-            (f"✅ Создана новая копия: **`{created_name}`**\n\n" if created_name else "")
+            (f"Создана новая копия: **`{created_name}`**\n\n" if created_name else "")
             + f"• **Размер текущей БД:** `{summary.get('size_bytes', 0) / 1024:.1f} КБ`\n"
             + f"• **Записей:** тикетов `{summary.get('ticket_history', 0)}` (активных `{summary.get('active_tickets', 0)}`), сезонов `{summary.get('top_seasons', 0)}`\n"
             + f"• **Канал авто-бэкапа:** {ch_label}\n\n"
@@ -3113,7 +3113,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         await self.broadcast_packet(payload)
 
         embed = discord.Embed(
-            title="📢 Объявление отправлено на сервер Minecraft",
+            title="Объявление отправлено на сервер Minecraft",
             description=f"**Текст:**\n{text.strip()}",
             color=Colors.GREEN,
             timestamp=datetime.now(timezone.utc),
@@ -3260,7 +3260,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         world_names = {
             "world": "🌲 Обычный мир (Верхний мир)",
-            "world_nether": "🔥 Нижний мир (Незер / Ад)",
+            "world_nether": "Нижний мир (Незер / Ад)",
             "world_the_end": "🌌 Энд (Край)",
         }
         w_title = world_names.get(data["world"], f"🗺️ {data['world']}")

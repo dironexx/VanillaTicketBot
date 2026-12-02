@@ -474,6 +474,26 @@ class BridgeLogicTests(unittest.TestCase):
             if os.path.exists(db_path):
                 os.remove(db_path)
 
+    def test_get_all_mute_roles_includes_ogranichenniy(self):
+        from unittest.mock import MagicMock
+        import discord
+        from cogs.verification import get_all_mute_roles
+
+        r_lim = MagicMock(spec=discord.Role)
+        r_lim.id = 101
+        r_lim.name = "Ограниченный"
+        r_other = MagicMock(spec=discord.Role)
+        r_other.id = 102
+        r_other.name = "Игрок"
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.roles = [r_other, r_lim]
+        guild.get_role.return_value = None
+
+        roles = get_all_mute_roles(guild, None)
+        self.assertIn(r_lim, roles)
+        self.assertNotIn(r_other, roles)
+
 
 if __name__ == "__main__":
     unittest.main()
