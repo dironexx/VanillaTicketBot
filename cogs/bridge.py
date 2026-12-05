@@ -1789,14 +1789,20 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         name="db_backup",
         aliases=["бэкап_бд", "бд_бэкап"],
     )
+    @commands.has_permissions(administrator=True)
     async def db_backup_cmd(
         self,
         ctx: commands.Context,
         action: Optional[str] = "now",
         channel: Optional[discord.TextChannel] = None,
     ):
-        if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+        is_admin = isinstance(ctx.author, discord.Member) and (
+            ctx.author.guild_permissions.administrator
+            or (ctx.guild and ctx.author.id == ctx.guild.owner_id)
+            or any(r.id in Config.ADMIN_ROLE_IDS for r in ctx.author.roles)
+        )
+        if not is_admin:
+            return await ctx.send("Эта команда доступна только администраторам сервера.", ephemeral=True)
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
 
@@ -2190,7 +2196,23 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         description="Отправить приватное сообщение игроку на сервер Minecraft",
     )
     @app_commands.describe(player="Никнейм игрока на сервере", text="Текст личного сообщения")
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def msg_mc_cmd(self, ctx: commands.Context, player: str, *, text: str):
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return await ctx.send("Команда доступна только на сервере.", ephemeral=True)
+
+        author_roles = {r.id for r in ctx.author.roles}
+        if (
+            ctx.author.is_timed_out()
+            or (Config.MUTE_ROLE_ID and Config.MUTE_ROLE_ID in author_roles)
+            or (Config.UNVERIFIED_ROLE_ID and Config.UNVERIFIED_ROLE_ID in author_roles)
+        ):
+            return await ctx.send("У вас нет доступа к отправке сообщений на сервер.", ephemeral=True)
+
+        clean_text = re.sub(r"[\r\n\x00-\x1f]+", " ", (text or "")).strip()[:250]
+        if not clean_text:
+            return await ctx.send("Текст сообщения не может быть пустым.", ephemeral=True)
+
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
 
@@ -2218,14 +2240,14 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             "target": clean_player,
             "author": ctx.author.display_name,
             "author_id": str(ctx.author.id),
-            "content": text.strip(),
+            "content": clean_text,
         }
         await self.broadcast_packet(payload)
 
         # 3. Отправка подтверждения пользователю в ЛС с кнопкой диалога
         embed = discord.Embed(
             title=f"✉️ Личное сообщение доставлено игроку {clean_player}",
-            description=f"Текст: *{text.strip()}*",
+            description=f"Текст: *{clean_text}*",
             color=Colors.BLUE,
             timestamp=datetime.now(timezone.utc),
         )
@@ -3020,10 +3042,10 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
 
         clean_target = (target or "").strip()
-        if not clean_target or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
+        if not clean_target or clean_target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
             return await ctx.send("Укажите корректный никнейм игрока или IP-адрес.", ephemeral=True)
 
-        clean_args = re.sub(r"[\r\n]+", " ", (args or "")).strip()[:200]
+        clean_args = re.sub(r"[\r\n;\x00-\x1f]+", " ", (args or "")).strip()[:200]
         full_cmd = f"{mc_cmd} {clean_target}" + (f" {clean_args}" if clean_args else "")
 
         if ctx.interaction:
@@ -3071,14 +3093,14 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         reason: str = "",
     ):
         clean_target = (target or "").strip()
-        if not clean_target or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
+        if not clean_target or clean_target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
             return await interaction.followup.send("Укажите корректный никнейм игрока или IP-адрес.", ephemeral=True)
 
         parts = []
-        clean_dur = (duration or "").strip()
+        clean_dur = re.sub(r"[\r\n;\x00-\x1f]+", " ", (duration or "")).strip()
         if clean_dur and clean_dur.lower() not in ("навсегда", "perm", "permanent", "—"):
             parts.append(clean_dur)
-        clean_reason = re.sub(r"[\r\n]+", " ", (reason or "")).strip()[:160]
+        clean_reason = re.sub(r"[\r\n;\x00-\x1f]+", " ", (reason or "")).strip()[:160]
         if clean_reason:
             parts.append(clean_reason)
         clean_args = " ".join(parts).strip()[:200]

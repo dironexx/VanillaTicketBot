@@ -154,7 +154,7 @@ async def get_or_create_spec_role(guild: Optional[discord.Guild], db: Optional[D
     if not guild:
         return None
 
-    role = get_spec_role(guild, db)
+    role = await asyncio.to_thread(get_spec_role, guild, db)
     if role:
         if db:
             await _async_db_call(db.set_setting, "spec_role_id", str(role.id))
@@ -740,7 +740,17 @@ class InsideTicketView(ui.View):
 
     @ui.button(label="Закрыть обращение", style=discord.ButtonStyle.danger, custom_id="persistent_close_btn")
     async def request_close(self, interaction: discord.Interaction, button: ui.Button):
-        if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)) and interaction.channel.id in _CLOSING_CHANNELS:
+        if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            return await _safe_send_interaction(interaction, "Канал обращения не найден.", ephemeral=True)
+        if not is_mod_or_admin(interaction):
+            creator_id = await _async_db_call(self.db.get_ticket_user_id, interaction.channel.id)
+            if creator_id is None or interaction.user.id != creator_id:
+                return await _safe_send_interaction(
+                    interaction,
+                    "Закрывать обращение может только его создатель или персонал.",
+                    ephemeral=True,
+                )
+        if interaction.channel.id in _CLOSING_CHANNELS:
             await _safe_send_interaction(interaction, "Обращение уже закрывается.", ephemeral=True)
             return
         opened = await _safe_send_modal(interaction, CloseReasonModal(self.db))
@@ -2380,6 +2390,14 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                         channel = g.get_channel_or_thread(ch_id)
                         if channel is not None:
                             break
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(ch_id)
+                    except discord.NotFound:
+                        await _async_db_call(self.db.delete_ticket, ch_id)
+                        continue
+                    except discord.HTTPException:
+                        continue
                 if not isinstance(channel, (discord.TextChannel, discord.Thread)) or (
                     isinstance(channel, discord.Thread) and channel.archived
                 ):
@@ -2575,6 +2593,9 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         if not await _async_db_call(self.db.is_ticket_channel, ctx.channel.id):
             return await ctx.send("Эта команда доступна только внутри активного тикета.", ephemeral=True, delete_after=5)
 
+        if not can_manage_ticket(ctx, self.db):
+            return await ctx.send("Закрывать обращение может только его создатель или персонал.", ephemeral=True)
+
         if ctx.channel.id in _CLOSING_CHANNELS:
             return await ctx.send("Обращение уже закрывается.", ephemeral=True)
 
@@ -2582,8 +2603,9 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             await ctx.defer(ephemeral=True)
 
         actual_reason = reason or "Не указана"
+        actor_label = f"сотрудником **{ctx.author.name}**" if is_mod_or_admin(ctx) else f"автором **{ctx.author.name}**"
         try:
-            await ctx.send(f"Закрытие обращения сотрудником **{ctx.author.name}**...", ephemeral=bool(ctx.interaction))
+            await ctx.send(f"Закрытие обращения {actor_label}...", ephemeral=bool(ctx.interaction))
         except discord.HTTPException:
             pass
         if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):

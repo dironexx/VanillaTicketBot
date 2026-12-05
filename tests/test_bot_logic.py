@@ -597,6 +597,59 @@ class BridgeLogicTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_security_fixes_db_backup_close_and_mc_punish(self):
+        async def _run():
+            import discord
+            from unittest.mock import AsyncMock, MagicMock
+            from cogs.bridge import BridgeCog
+            from cogs.tickets import TicketsCog
+
+            # 1. db_backup_cmd rejects non-admin mod
+            bridge = BridgeCog.__new__(BridgeCog)
+            bridge.bot = MagicMock()
+            bridge.db = MagicMock()
+            ctx = MagicMock()
+            ctx.author = MagicMock(spec=discord.Member)
+            ctx.author.roles = []
+            ctx.author.guild_permissions = MagicMock(administrator=False)
+            ctx.author.id = 123
+            ctx.guild = MagicMock(owner_id=999)
+            ctx.send = AsyncMock()
+            await bridge.db_backup_cmd.callback(bridge, ctx, "send", None)
+            ctx.send.assert_called_once()
+            self.assertIn("администраторам", ctx.send.call_args.args[0])
+
+            # 2. _run_mc_punishment rejects leading '-' target
+            ctx2 = MagicMock()
+            ctx2.author = MagicMock(spec=discord.Member)
+            ctx2.author.id = 1
+            ctx2.author.roles = []
+            ctx2.author.guild_permissions = MagicMock(administrator=True)
+            ctx2.guild = MagicMock(owner_id=1)
+            ctx2.interaction = None
+            ctx2.send = AsyncMock()
+            await bridge._run_mc_punishment(ctx2, "ban", "Ban", "-s", "test")
+            ctx2.send.assert_called_once()
+            self.assertIn("корректный", ctx2.send.call_args.args[0])
+
+            # 3. close_cmd rejects third-party user in ticket
+            t_cog = TicketsCog.__new__(TicketsCog)
+            t_cog.bot = MagicMock()
+            t_cog.db = MagicMock()
+            t_cog.db.is_ticket_channel.return_value = True
+            t_cog.db.get_ticket_user_id.return_value = 111
+            ctx3 = MagicMock()
+            ctx3.channel = MagicMock(id=555)
+            ctx3.author = MagicMock(id=222, roles=[])
+            ctx3.author.guild_permissions = MagicMock(administrator=False)
+            ctx3.guild = MagicMock(owner_id=999)
+            ctx3.send = AsyncMock()
+            await t_cog.close_cmd.callback(t_cog, ctx3, reason="test")
+            ctx3.send.assert_called_once()
+            self.assertIn("создатель или персонал", ctx3.send.call_args.args[0])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
