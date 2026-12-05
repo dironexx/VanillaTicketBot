@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import os
+import random
 import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar, Union
 
 import discord
 from discord import ui, app_commands
@@ -18,6 +19,7 @@ from design import AG, Colors
 logger = logging.getLogger("VanillaBot.Tickets")
 
 T = TypeVar("T")
+TicketChannel = Union[discord.TextChannel, discord.Thread]
 
 SPEC_ROLE_NAMES = ("спек", "спектатор", "spectator", "наблюдатель", "спек тикеты", "тикет спек")
 
@@ -300,7 +302,7 @@ def can_manage_ticket(ctx: commands.Context, db: DatabaseManager) -> bool:
     return ticket_author_id is not None and ctx.author.id == ticket_author_id
 
 
-async def save_transcript_to_file(channel: discord.TextChannel) -> str:
+async def save_transcript_to_file(channel: TicketChannel) -> str:
     file_time = get_msk_now().strftime("%Y%m%d_%H%M%S")
     filename = os.path.join(Config.TRANSCRIPTS_DIR, f"{channel.name}_{file_time}.txt")
 
@@ -420,10 +422,90 @@ def build_suspect_embed(bot: commands.Bot, db: DatabaseManager, suspect_nick: st
 _CLOSING_CHANNELS: set[int] = set()
 
 
+async def get_ticket_log_channel(
+    bot: commands.Bot,
+    db: Optional[DatabaseManager],
+) -> Optional[discord.TextChannel]:
+    """Возвращает канал логов тикетов (по умолчанию Config.TICKET_LOG_CHANNEL_ID = 1578702145996456026)."""
+    candidates: list[int] = []
+    if db is not None:
+        for key_name in ("ticket_log_channel_id", "log_channel_id"):
+            try:
+                saved = await _async_db_call(db.get_setting, key_name)
+                if saved and str(saved).strip().isdigit() and int(saved) > 0:
+                    candidates.append(int(saved))
+            except Exception:
+                pass
+    for fallback_id in (getattr(Config, "TICKET_LOG_CHANNEL_ID", 0), getattr(Config, "LOG_CHANNEL_ID", 0)):
+        if fallback_id and int(fallback_id) > 0:
+            candidates.append(int(fallback_id))
+
+    seen: set[int] = set()
+    for cid in candidates:
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ch = bot.get_channel(cid)
+        if ch is None:
+            try:
+                ch = await bot.fetch_channel(cid)
+            except Exception:
+                ch = None
+        if isinstance(ch, discord.TextChannel):
+            return ch
+    return None
+
+
+async def send_ticket_log(
+    bot: commands.Bot,
+    db: Optional[DatabaseManager],
+    *,
+    title: str,
+    description: Optional[str] = None,
+    color: int = Colors.DARK,
+    fields: Optional[list[tuple[str, str, bool]]] = None,
+    thumbnail_url: Optional[str] = None,
+    guild: Optional[discord.Guild] = None,
+    extra_embeds: Optional[list[discord.Embed]] = None,
+    file_path: Optional[str] = None,
+):
+    """Отправляет аккуратно оформленный лог события тикета в канал логов тикетов."""
+    log_ch = await get_ticket_log_channel(bot, db)
+    if not log_ch:
+        return
+
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    guild_icon = guild.icon.url if guild and guild.icon else None
+    if guild_icon:
+        embed.set_author(name="Vanilla Land • Логи тикетов", icon_url=guild_icon)
+    else:
+        embed.set_author(name="Vanilla Land • Логи тикетов")
+    if thumbnail_url:
+        embed.set_thumbnail(url=thumbnail_url)
+    for name, val, inline in fields or []:
+        safe_val = str(val or "—")[:1024]
+        embed.add_field(name=str(name)[:256], value=safe_val, inline=inline)
+    embed.set_footer(text="Vanilla Land • Система обращений", icon_url=guild_icon)
+
+    embeds_to_send = [embed] + (extra_embeds or [])
+    try:
+        if file_path and await asyncio.to_thread(os.path.exists, file_path):
+            await log_ch.send(embeds=embeds_to_send, file=discord.File(file_path))
+        else:
+            await log_ch.send(embeds=embeds_to_send)
+    except Exception as log_err:
+        logger.warning("Не удалось отправить лог тикета в канал %s: %s", log_ch.id, log_err)
+
+
 async def close_ticket_process(
     bot: commands.Bot,
     db: DatabaseManager,
-    channel: discord.TextChannel,
+    channel: TicketChannel,
     closed_by_name: str,
     reason: str = "Не указана",
 ):
@@ -499,52 +581,58 @@ async def close_ticket_process(
             except Exception as e:
                 logger.warning("Ошибка отправки ЛС %s: %s", user_id, e)
 
-        # Отправка транскрипта в канал логов (приоритет: ticket_log_channel_id -> log_channel_id -> Config.LOG_CHANNEL_ID)
-        log_ch = None
-        for key_name in ("ticket_log_channel_id", "log_channel_id"):
-            saved_log_id = await _async_db_call(db.get_setting, key_name)
-            if saved_log_id and str(saved_log_id).isdigit():
-                cand = bot.get_channel(int(saved_log_id))
-                if isinstance(cand, discord.TextChannel):
-                    log_ch = cand
-                    break
-        if not log_ch and Config.LOG_CHANNEL_ID:
-            cand = bot.get_channel(Config.LOG_CHANNEL_ID)
-            if isinstance(cand, discord.TextChannel):
-                log_ch = cand
+        # Отправка транскрипта и отчёта в канал логов тикетов
+        user_display = f"<@{user_id}> (`{user_id}`)" if user_id else "*Неизвестен*"
+        is_auto = "авто" in closed_by_name.lower()
+        log_fields = [
+            ("Обращение", f"`#{channel.name}` ({channel.mention})", True),
+            ("Автор", user_display, True),
+            ("Закрыл", f"**{closed_by_name}**", True),
+            ("Причина закрытия", reason or "Не указана", False),
+        ]
+        author_member = channel.guild.get_member(user_id) if (user_id and channel.guild) else None
+        await send_ticket_log(
+            bot,
+            db,
+            title=f"Тикет закрыт • #{channel.name}",
+            color=Colors.YELLOW if is_auto else Colors.GREEN,
+            fields=log_fields,
+            thumbnail_url=author_member.display_avatar.url if author_member else None,
+            guild=channel.guild,
+            extra_embeds=[transcript_embed] if transcript_embed else None,
+            file_path=saved_file if (is_truncated and file_exists and saved_file) else None,
+        )
 
-        if isinstance(log_ch, discord.TextChannel):
-            user_display = f"<@{user_id}> (`{user_id}`)" if user_id else "*Неизвестен*"
-            embed_log = discord.Embed(
-                title=f"Архив обращения • #{channel.name}",
-                color=Colors.INDIGO,
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed_log.add_field(name="Автор", value=user_display, inline=True)
-            embed_log.add_field(name="Закрыл", value=f"**{closed_by_name}**", inline=True)
-            embed_log.add_field(name="Причина", value=reason, inline=False)
-            embed_log.set_footer(text="Vanilla Land • Архив тикетов")
-            try:
-                log_embeds = [embed_log] + ([transcript_embed] if transcript_embed else [])
-                if is_truncated and file_exists and saved_file:
-                    await log_ch.send(embeds=log_embeds, file=discord.File(saved_file))
-                else:
-                    await log_ch.send(embeds=log_embeds)
-            except Exception as log_err:
-                logger.warning("Не удалось отправить транскрипт в лог-канал: %s", log_err)
-
-        # Сначала удаляем канал из Discord, и только после подтверждения удаления очищаем БД
+        # Закрываем ветку (архивация + блокировка) или удаляем текстовый канал
         deleted = channel_already_deleted
         if not deleted:
-            try:
-                await channel.delete(reason=f"Тикет закрыт: {closed_by_name} ({reason})")
-                deleted = True
-            except discord.NotFound:
-                deleted = True
-            except discord.Forbidden:
-                logger.error("Нет прав (Forbidden) на удаление канала тикета %s", channel.id)
-            except Exception as e:
-                logger.error("Ошибка удаления тикета %s: %s", channel.id, e)
+            if isinstance(channel, discord.Thread):
+                try:
+                    await channel.edit(
+                        archived=True,
+                        locked=True,
+                        reason=f"Тикет закрыт: {closed_by_name} ({reason})",
+                    )
+                    deleted = True
+                except discord.NotFound:
+                    deleted = True
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    logger.warning("Не удалось заархивировать ветку %s, пробуем удалить: %s", channel.id, e)
+                    try:
+                        await channel.delete(reason=f"Тикет закрыт: {closed_by_name} ({reason})")
+                        deleted = True
+                    except Exception as del_err:
+                        logger.error("Ошибка удаления ветки тикета %s: %s", channel.id, del_err)
+            else:
+                try:
+                    await channel.delete(reason=f"Тикет закрыт: {closed_by_name} ({reason})")
+                    deleted = True
+                except discord.NotFound:
+                    deleted = True
+                except discord.Forbidden:
+                    logger.error("Нет прав (Forbidden) на удаление канала тикета %s", channel.id)
+                except Exception as e:
+                    logger.error("Ошибка удаления тикета %s: %s", channel.id, e)
 
         if deleted:
             await _async_db_call(db.close_ticket, channel.id, closed_by_name, reason, saved_file)
@@ -567,7 +655,7 @@ class CloseReasonModal(ui.Modal, title="Закрытие обращения"):
 
     async def on_submit(self, interaction: discord.Interaction):
         reason = (self.reason_input.value or "").strip() or "Вопрос решен"
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
             await _safe_send_interaction(interaction, "Канал обращения не найден.", ephemeral=True)
             return
         if interaction.channel.id in _CLOSING_CHANNELS:
@@ -619,7 +707,7 @@ class InsideTicketView(ui.View):
 
     @ui.button(label="Закрыть обращение", style=discord.ButtonStyle.danger, custom_id="persistent_close_btn")
     async def request_close(self, interaction: discord.Interaction, button: ui.Button):
-        if isinstance(interaction.channel, discord.TextChannel) and interaction.channel.id in _CLOSING_CHANNELS:
+        if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)) and interaction.channel.id in _CLOSING_CHANNELS:
             await _safe_send_interaction(interaction, "Обращение уже закрывается.", ephemeral=True)
             return
         opened = await _safe_send_modal(interaction, CloseReasonModal(self.db))
@@ -722,14 +810,14 @@ async def _check_user_can_create_ticket(
 
     if await _async_db_call(db.user_has_open_ticket, user.id):
         active_rows = await _async_db_call(db.get_all_active_tickets)
-        existing_channel: Optional[discord.TextChannel] = None
+        existing_channel: Optional[TicketChannel] = None
         stale_channel_ids: list[int] = []
         for row in active_rows:
             row_ch_id, row_user_id = row[0], row[1]
             if row_user_id != user.id:
                 continue
-            ch = guild.get_channel(row_ch_id)
-            if isinstance(ch, discord.TextChannel):
+            ch = guild.get_channel_or_thread(row_ch_id)
+            if isinstance(ch, discord.TextChannel) or (isinstance(ch, discord.Thread) and not ch.archived):
                 existing_channel = ch
             else:
                 stale_channel_ids.append(row_ch_id)
@@ -743,13 +831,52 @@ async def _check_user_can_create_ticket(
     return None
 
 
+def pick_random_staff_for_ticket(
+    guild: discord.Guild,
+    spec_role: Optional[discord.Role],
+    exclude_user_id: int,
+) -> tuple[Optional[discord.Member], Optional[discord.Member]]:
+    """Выбирает 1 случайного модератора и 1 случайного спека (с приоритетом онлайн-участников)."""
+    mod_candidates: list[discord.Member] = []
+    seen_ids: set[int] = set()
+    for role_id in Config.MOD_ROLE_IDS:
+        role = guild.get_role(role_id)
+        if not role or any(w in role.name.lower() for w in ("смм", "smm")):
+            continue
+        for member in role.members:
+            if member.bot or member.id == exclude_user_id or member.id in seen_ids:
+                continue
+            seen_ids.add(member.id)
+            mod_candidates.append(member)
+
+    online_mods = [m for m in mod_candidates if m.status != discord.Status.offline]
+    picked_mod = random.choice(online_mods or mod_candidates) if mod_candidates else None
+
+    spec_candidates: list[discord.Member] = []
+    if spec_role:
+        for member in spec_role.members:
+            if member.bot or member.id == exclude_user_id:
+                continue
+            if picked_mod and member.id == picked_mod.id:
+                continue
+            spec_candidates.append(member)
+
+    online_specs = [m for m in spec_candidates if m.status != discord.Status.offline]
+    picked_spec = random.choice(online_specs or spec_candidates) if spec_candidates else None
+    return picked_mod, picked_spec
+
+
 async def create_ticket_channel(
     guild: discord.Guild,
     user: discord.Member,
     db: DatabaseManager,
     fallback_channel: Optional[discord.TextChannel] = None,
     topic_key: str = "help",
-) -> tuple[Optional[discord.TextChannel], str]:
+    *,
+    form_answers: Optional[list[tuple[str, str]]] = None,
+    topic_override_label: Optional[str] = None,
+    bot: Optional[commands.Bot] = None,
+) -> tuple[Optional[TicketChannel], str]:
     if user.id in _CREATING_TICKETS:
         return None, "Ваше обращение уже создается, пожалуйста подождите пару секунд..."
     _CREATING_TICKETS.add(user.id)
@@ -758,116 +885,389 @@ async def create_ticket_channel(
         if block_msg:
             return None, block_msg
 
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True),
-            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, attach_files=True, read_message_history=True, manage_channels=True),
-        }
+        spec_role = await get_or_create_spec_role(guild, db)
+        picked_mod, picked_spec = pick_random_staff_for_ticket(guild, spec_role, user.id)
 
         mentions_list = [user.mention]
+        if picked_mod:
+            mentions_list.append(picked_mod.mention)
+        if picked_spec:
+            mentions_list.append(picked_spec.mention)
 
-        # Роли для пинга в тикете (по теме обращения; фолбэк — общие или Config)
-        ping_roles: list[discord.Role] = []
-        for role_id in get_ticket_ping_role_ids(db, topic_key=topic_key):
-            role = guild.get_role(role_id)
-            if not role or role in ping_roles:
-                continue
-            ping_roles.append(role)
-            overwrites[role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                attach_files=True,
-                read_message_history=True,
-            )
-            if role.mention not in mentions_list:
-                mentions_list.append(role.mention)
-
-        for role_id in Config.MOD_ROLE_IDS:
-            role = guild.get_role(role_id)
-            if role:
-                # Исключаем роль СММ из пингов тикета
-                if any(w in role.name.lower() for w in ("смм", "smm")):
-                    continue
-                overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
-                # Если настроены отдельные роли пинга — не пингуем модерацию целиком
-                if not ping_roles and role.mention not in mentions_list:
-                    mentions_list.append(role.mention)
-
-        # Выдача доступа роли спека к тикету
-        spec_role = await get_or_create_spec_role(guild, db)
-        if spec_role:
-            overwrites[spec_role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                attach_files=True,
-                read_message_history=True,
-                embed_links=True,
-            )
-
-        target_category = None
-        saved_cat_id = await _async_db_call(db.get_setting, "tickets_category_id")
-        if saved_cat_id and str(saved_cat_id).isdigit():
-            cand_cat = guild.get_channel(int(saved_cat_id))
-            if isinstance(cand_cat, discord.CategoryChannel):
-                target_category = cand_cat
-        if not target_category and Config.TICKETS_CATEGORY_ID:
-            target_category = guild.get_channel(Config.TICKETS_CATEGORY_ID)
-        if not target_category and fallback_channel:
-            target_category = fallback_channel.category
-
-        # Проверяем лимит 50 каналов в категории
-        if target_category and isinstance(target_category, discord.CategoryChannel) and len(target_category.channels) >= 50:
-            target_category = None
+        parent_channel: Optional[discord.TextChannel] = None
+        if getattr(Config, "PANEL_CHANNEL_ID", 0):
+            cand_panel = guild.get_channel(Config.PANEL_CHANNEL_ID)
+            if isinstance(cand_panel, discord.TextChannel):
+                parent_channel = cand_panel
+        if not parent_channel and isinstance(fallback_channel, discord.TextChannel):
+            parent_channel = fallback_channel
+        if not parent_channel:
+            return None, "Не найден канал поддержки (`PANEL_CHANNEL_ID`) для создания ветки тикета."
 
         topic_meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["help"])
-        topic_label = topic_meta["label"]
+        topic_label = topic_override_label or topic_meta["label"]
         hints_block = "\n".join(f"• {h}" for h in topic_meta["hints"])
 
         async with _TICKET_CREATE_LOCK:
             ticket_num = await _async_db_call(db.get_next_ticket_number)
-            channel_name = f"тикет-{ticket_num:03d}"
+            thread_name = f"тикет-{ticket_num:03d}"
 
             try:
-                ticket_channel = await guild.create_text_channel(
-                    name=channel_name,
-                    category=target_category,
-                    overwrites=overwrites,
-                    topic=f"Тема: {topic_label} | Игрок: {user.name} ({user.id}) | Создан: {get_msk_now().strftime('%d.%m.%Y %H:%M')}",
+                ticket_thread = await parent_channel.create_thread(
+                    name=thread_name,
+                    type=discord.ChannelType.private_thread,
+                    auto_archive_duration=10080,
+                    invitable=False,
+                    reason=f"Тикет #{ticket_num:03d} ({topic_label}) от {user.name}",
                 )
             except discord.HTTPException as err:
-                logger.error("Не удалось создать канал тикета в Discord: %s (код %s)", err, getattr(err, "code", None))
-                if getattr(err, "code", 0) == 30013:
-                    return None, "Категория тикетов переполнена (максимум 50). Обратитесь к администратору."
-                return None, "Ошибка Discord при создании канала тикета. Попробуйте через пару минут."
+                logger.error("Не удалось создать ветку тикета в Discord: %s (код %s)", err, getattr(err, "code", None))
+                return None, "Ошибка Discord при создании ветки тикета. Проверьте права бота на приватные ветки."
 
-            await _async_db_call(db.save_ticket, ticket_channel.id, user.id, user.name, ticket_num)
+            await _async_db_call(db.save_ticket, ticket_thread.id, user.id, user.name, ticket_num)
+
+        for member_to_add in (user, picked_mod, picked_spec):
+            if member_to_add is not None:
+                try:
+                    await ticket_thread.add_user(member_to_add)
+                except discord.HTTPException as add_err:
+                    logger.debug("Не удалось добавить %s в ветку %s: %s", member_to_add.id, ticket_thread.id, add_err)
 
         await _ensure_member_can_write_in_ticket(user, guild, db)
 
+        desc = f"Здравствуйте, {user.mention}. Ваше обращение принято в работу."
+        if not form_answers:
+            desc += f"\n\nЧтобы мы помогли быстрее, укажите:\n{hints_block}"
+
         embed = discord.Embed(
             title=f"Обращение #{ticket_num:03d} • {topic_label}",
-            description=(
-                f"Здравствуйте, {user.mention}. Ваше обращение принято в работу.\n\n"
-                "Чтобы мы помогли быстрее, укажите:\n"
-                f"{hints_block}"
-            ),
-            color=Colors.INDIGO,
+            description=desc,
+            color=Colors.DARK,
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_author(name="Vanilla Land • Служба поддержки", icon_url=guild.icon.url if guild.icon else None)
         embed.set_thumbnail(url=user.display_avatar.url)
-        embed.add_field(name="Номер", value=f"`#{ticket_num:03d}`", inline=True)
         embed.add_field(name="Автор", value=user.mention, inline=True)
+        embed.add_field(name="Модератор", value=picked_mod.mention if picked_mod else "Не назначен", inline=True)
+        embed.add_field(name="Спек", value=picked_spec.mention if picked_spec else "Не назначен", inline=True)
+
+        if form_answers:
+            for q_title, q_val in form_answers:
+                clean_val = (q_val or "").strip() or "Не указано"
+                embed.add_field(name=q_title[:256], value=clean_val[:1024], inline=False)
+
         embed.set_footer(text="Vanilla Land • Поддержка | Управление: !add, !remove, !rename, !close")
 
         try:
-            await ticket_channel.send(content=" ".join(mentions_list), embed=embed, view=InsideTicketView(db))
+            await ticket_thread.send(content=" ".join(mentions_list), embed=embed, view=InsideTicketView(db))
         except discord.HTTPException as err:
-            logger.warning("Не удалось отправить стартовое сообщение в %s: %s", ticket_channel.id, err)
+            logger.warning("Не удалось отправить стартовое сообщение в %s: %s", ticket_thread.id, err)
 
-        return ticket_channel, f"Обращение создано: {ticket_channel.mention}"
+        if bot is not None:
+            log_fields: list[tuple[str, str, bool]] = [
+                ("Обращение", f"`#{ticket_num:03d}` ({ticket_thread.mention})", True),
+                ("Тема", topic_label, True),
+                ("Автор", f"{user.mention} (`{user.id}`)", True),
+                ("Модератор", picked_mod.mention if picked_mod else "Не назначен", True),
+                ("Спек", picked_spec.mention if picked_spec else "Не назначен", True),
+            ]
+            if form_answers:
+                summary_lines = [f"**{k}:** {(v or '—')[:180]}" for k, v in form_answers]
+                log_fields.append(("Анкета", "\n".join(summary_lines)[:1024], False))
+            await send_ticket_log(
+                bot,
+                db,
+                title=f"Тикет открыт • #{ticket_num:03d}",
+                color=Colors.DARK,
+                fields=log_fields,
+                thumbnail_url=user.display_avatar.url,
+                guild=guild,
+            )
+
+        return ticket_thread, f"Обращение создано: {ticket_thread.mention}"
     finally:
         _CREATING_TICKETS.discard(user.id)
+
+
+def _extract_label_value(label: ui.Label) -> str:
+    comp = label.component
+    if isinstance(comp, ui.TextInput):
+        return (comp.value or "").strip()
+    if isinstance(comp, ui.RadioGroup):
+        return (comp.value or "").strip()
+    return ""
+
+
+class HelpTicketModal(ui.Modal, title="Форма №1. Помощь"):
+    warning_text = ui.TextDisplay("Не указывайте в обращении пароли, токены и другую конфиденциальную информацию.")
+    nick_label = ui.Label(
+        text="Игровой ник",
+        description="Укажи ник, под которым играешь на сервере.",
+        component=ui.TextInput(placeholder="Введи свой ник в Minecraft", max_length=32, required=True),
+    )
+    direction_label = ui.Label(
+        text="Выбери направление обращения.",
+        component=ui.RadioGroup(
+            options=[
+                discord.RadioGroupOption(label="Вопрос по серверу", value="Вопрос по серверу"),
+                discord.RadioGroupOption(label="Предложение по улучшению", value="Предложение по улучшению"),
+                discord.RadioGroupOption(label="Другая ситуация", value="Другая ситуация"),
+            ],
+            required=True,
+        ),
+    )
+    desc_label = ui.Label(
+        text="Опиши свой вопрос или предложение",
+        description="Укажи все детали, которые помогут нам разобраться в ситуации.",
+        component=ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder="Подробно расскажи, с чем нужна помощь",
+            max_length=1500,
+            required=True,
+        ),
+    )
+
+    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
+        super().__init__()
+        self.db = db
+        self.fallback_channel = fallback_channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        user = interaction.user
+        if not guild or not isinstance(user, discord.Member):
+            return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
+        direction = _extract_label_value(self.direction_label) or "Помощь"
+        answers = [
+            ("Игровой ник", _extract_label_value(self.nick_label)),
+            ("Направление обращения", direction),
+            ("Описание", _extract_label_value(self.desc_label)),
+        ]
+        _ch, msg = await create_ticket_channel(
+            guild,
+            user,
+            self.db,
+            self.fallback_channel,
+            topic_key="help",
+            form_answers=answers,
+            topic_override_label=f"Помощь ({direction})",
+            bot=interaction.client,
+        )
+        await _safe_send_interaction(interaction, msg, ephemeral=True)
+
+
+class ReportPlayerModal(ui.Modal, title="Форма №2. Жалоба на игрока"):
+    nick_label = ui.Label(
+        text="Твой игровой ник",
+        description="Ник игрока, который подаёт жалобу.",
+        component=ui.TextInput(placeholder="Укажи свой ник в Minecraft", max_length=32, required=True),
+    )
+    target_label = ui.Label(
+        text="Ник нарушителя",
+        description="Если нарушителей несколько, остальных укажи в описании ситуации.",
+        component=ui.TextInput(placeholder="Введи ник игрока, на которого жалуешься...", max_length=64, required=True),
+    )
+    when_label = ui.Label(
+        text="Дата и время нарушения",
+        description="Укажи хотя бы примерное время происшествия.",
+        component=ui.TextInput(placeholder="Например: 05.12.2026, около 18:30 МСК", max_length=64, required=True),
+    )
+    desc_label = ui.Label(
+        text="Описание нарушения",
+        description="Подробно опиши ситуацию и действия игрока.",
+        component=ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder="Расскажи, что произошло и при каких обстоятельствах",
+            max_length=1500,
+            required=True,
+        ),
+    )
+    proof_label = ui.Label(
+        text="Доказательства нарушения",
+        description="Если нет ссылок, прикрепи доказательства после создания обращения.",
+        component=ui.TextInput(placeholder="Вставь ссылки на скриншоты, видео...", max_length=500, required=False),
+    )
+
+    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
+        super().__init__()
+        self.db = db
+        self.fallback_channel = fallback_channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        user = interaction.user
+        if not guild or not isinstance(user, discord.Member):
+            return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
+        answers = [
+            ("Игровой ник", _extract_label_value(self.nick_label)),
+            ("Ник нарушителя", _extract_label_value(self.target_label)),
+            ("Дата и время нарушения", _extract_label_value(self.when_label)),
+            ("Описание нарушения", _extract_label_value(self.desc_label)),
+            ("Доказательства", _extract_label_value(self.proof_label) or "Будут приложены в ветке"),
+        ]
+        _ch, msg = await create_ticket_channel(
+            guild,
+            user,
+            self.db,
+            self.fallback_channel,
+            topic_key="report",
+            form_answers=answers,
+            bot=interaction.client,
+        )
+        await _safe_send_interaction(interaction, msg, ephemeral=True)
+
+
+class ReportModModal(ui.Modal, title="4. Жалоба на модерацию"):
+    nick_label = ui.Label(
+        text="Твой игровой ник",
+        description="Ник игрока, который подаёт обращение.",
+        component=ui.TextInput(placeholder="Укажи свой ник на Vanilla Land", max_length=32, required=True),
+    )
+    mod_label = ui.Label(
+        text="Ник модератора",
+        description="На кого подаётся жалоба или чьи действия обжалуются.",
+        component=ui.TextInput(placeholder="Укажи ник модератора или администратора", max_length=64, required=True),
+    )
+    when_label = ui.Label(
+        text="Дата и время ситуации",
+        description="Это поможет администрации проверить обстоятельства.",
+        component=ui.TextInput(placeholder="Укажи дату и примерное время", max_length=64, required=True),
+    )
+    desc_label = ui.Label(
+        text="Описание ситуации",
+        description="Расскажи, что произошло и почему считаешь действия модератора неверными.",
+        component=ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder="Опиши действия модератора и причину жалобы",
+            max_length=1500,
+            required=True,
+        ),
+    )
+    proof_label = ui.Label(
+        text="Доказательства",
+        description="Если нет ссылок, прикрепи файлы после создания ветки.",
+        component=ui.TextInput(placeholder="Ссылки на скриншоты, видео или переписку...", max_length=500, required=False),
+    )
+
+    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
+        super().__init__()
+        self.db = db
+        self.fallback_channel = fallback_channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        user = interaction.user
+        if not guild or not isinstance(user, discord.Member):
+            return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
+        answers = [
+            ("Игровой ник", _extract_label_value(self.nick_label)),
+            ("Ник модератора", _extract_label_value(self.mod_label)),
+            ("Дата и время ситуации", _extract_label_value(self.when_label)),
+            ("Описание ситуации", _extract_label_value(self.desc_label)),
+            ("Доказательства", _extract_label_value(self.proof_label) or "Будут приложены в ветке"),
+        ]
+        _ch, msg = await create_ticket_channel(
+            guild,
+            user,
+            self.db,
+            self.fallback_channel,
+            topic_key="mod_report",
+            form_answers=answers,
+            bot=interaction.client,
+        )
+        await _safe_send_interaction(interaction, msg, ephemeral=True)
+
+
+class GeneralTopicModal(ui.Modal):
+    def __init__(
+        self,
+        topic_key: str,
+        db: DatabaseManager,
+        fallback_channel: Optional[discord.TextChannel],
+    ):
+        meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["help"])
+        super().__init__(title=f"Обращение: {meta['label']}"[:45])
+        self.topic_key = topic_key
+        self.db = db
+        self.fallback_channel = fallback_channel
+
+        detail_prompts = {
+            "account": ("Прошлый ник / тип проблемы", "Если менялся ник или проблема с донатом/входом"),
+            "shop_rent": ("Номер точки / срок / координаты", "Укажи номер торговой точки или идею постройки"),
+            "event": ("Название и примерная дата", "Когда планируешь провести ивент"),
+            "tech": ("Версия игры и моды", "Например: 1.21.4 Fabric, Simple Voice Chat"),
+        }
+        d_title, d_desc = detail_prompts.get(topic_key, ("Краткая суть", "Укажи ключевые детали"))
+
+        self.nick_label = ui.Label(
+            text="Твой игровой ник",
+            description="Укажи ник, под которым играешь на сервере.",
+            component=ui.TextInput(placeholder="Введи свой ник в Minecraft", max_length=32, required=True),
+        )
+        self.detail_label = ui.Label(
+            text=d_title[:45],
+            description=d_desc[:100],
+            component=ui.TextInput(placeholder=d_desc[:100], max_length=120, required=True),
+        )
+        self.desc_label = ui.Label(
+            text="Подробное описание",
+            description="Расскажи все детали, чтобы мы помогли быстрее.",
+            component=ui.TextInput(
+                style=discord.TextStyle.paragraph,
+                placeholder="Подробно опиши ситуацию...",
+                max_length=1500,
+                required=True,
+            ),
+        )
+        self.proof_label = ui.Label(
+            text="Ссылки или скриншоты",
+            description="Необязательно — можно прикрепить файлы в ветке.",
+            component=ui.TextInput(placeholder="Ссылки на скриншоты или логи (если есть)", max_length=500, required=False),
+        )
+        self.add_item(self.nick_label)
+        self.add_item(self.detail_label)
+        self.add_item(self.desc_label)
+        self.add_item(self.proof_label)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        user = interaction.user
+        if not guild or not isinstance(user, discord.Member):
+            return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
+        answers = [
+            ("Игровой ник", _extract_label_value(self.nick_label)),
+            (self.detail_label.text, _extract_label_value(self.detail_label)),
+            ("Подробное описание", _extract_label_value(self.desc_label)),
+            ("Ссылки / скриншоты", _extract_label_value(self.proof_label) or "Не приложены"),
+        ]
+        _ch, msg = await create_ticket_channel(
+            guild,
+            user,
+            self.db,
+            self.fallback_channel,
+            topic_key=self.topic_key,
+            form_answers=answers,
+            bot=interaction.client,
+        )
+        await _safe_send_interaction(interaction, msg, ephemeral=True)
+
+
+def build_ticket_modal(
+    topic_key: str,
+    db: DatabaseManager,
+    fallback_channel: Optional[discord.TextChannel],
+) -> ui.Modal:
+    if topic_key == "help":
+        return HelpTicketModal(db, fallback_channel)
+    if topic_key == "report":
+        return ReportPlayerModal(db, fallback_channel)
+    if topic_key == "mod_report":
+        return ReportModModal(db, fallback_channel)
+    return GeneralTopicModal(topic_key, db, fallback_channel)
 
 
 class TicketTopicSelect(ui.Select):
@@ -892,17 +1292,8 @@ class TicketTopicSelect(ui.Select):
             return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
 
         topic_key = self.values[0]
-        try:
-            await interaction.response.edit_message(content="Создаю обращение...", embed=None, view=None)
-        except (discord.NotFound, discord.HTTPException, discord.InteractionResponded):
-            if not await _safe_defer(interaction, ephemeral=True):
-                return
-
-        _ch, msg = await create_ticket_channel(guild, user, self.db, self.fallback_channel, topic_key=topic_key)
-        try:
-            await interaction.edit_original_response(content=msg, embed=None, view=None)
-        except Exception:
-            await _safe_send_interaction(interaction, msg, ephemeral=True)
+        modal = build_ticket_modal(topic_key, self.db, self.fallback_channel)
+        await _safe_send_modal(interaction, modal)
 
 
 class TicketTopicView(ui.View):
@@ -943,21 +1334,10 @@ class TicketPanel(ui.View):
             await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
             return
 
-        if not interaction.response.is_done():
-            try:
-                await interaction.response.defer(ephemeral=True, thinking=True)
-            except (discord.NotFound, discord.HTTPException, discord.InteractionResponded):
-                pass
-
-        block_msg = await _check_user_can_create_ticket(guild, user, self.db)
-        if block_msg:
-            await _safe_send_interaction(interaction, block_msg, ephemeral=True)
-            return
-
         topic_key = select.values[0]
         fallback = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
-        _ch, msg = await create_ticket_channel(guild, user, self.db, fallback, topic_key=topic_key)
-        await _safe_send_interaction(interaction, msg, ephemeral=True)
+        modal = build_ticket_modal(topic_key, self.db, fallback)
+        await _safe_send_modal(interaction, modal)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
         logger.error("Ошибка в TicketPanel (%s): %s", getattr(item, "custom_id", item), error, exc_info=error)
@@ -1444,7 +1824,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild or not isinstance(message.channel, discord.TextChannel):
+        if message.author.bot or not message.guild or not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
             return
 
         ch_id = message.channel.id
@@ -1503,7 +1883,14 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             ch_id, user_id, user_name, last_act_str, created = row
             try:
                 channel = self.bot.get_channel(ch_id)
-                if not isinstance(channel, discord.TextChannel):
+                if channel is None:
+                    for g in self.bot.guilds:
+                        channel = g.get_channel_or_thread(ch_id)
+                        if channel is not None:
+                            break
+                if not isinstance(channel, (discord.TextChannel, discord.Thread)) or (
+                    isinstance(channel, discord.Thread) and channel.archived
+                ):
                     await _async_db_call(self.db.delete_ticket, ch_id)
                     continue
 
@@ -1572,7 +1959,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             await ctx.send(f"Закрытие обращения сотрудником **{ctx.author.name}**...", ephemeral=bool(ctx.interaction))
         except discord.HTTPException:
             pass
-        if isinstance(ctx.channel, discord.TextChannel):
+        if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
             await close_ticket_process(self.bot, self.db, ctx.channel, ctx.author.name, actual_reason)
 
     # --- ДОБАВИТЬ УЧАСТНИКА В ТИКЕТ (МОЖЕТ И АВТОР ТИКЕТА) ---
@@ -1585,7 +1972,29 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         if not can_manage_ticket(ctx, self.db):
             return await ctx.send("Управлять участниками тикета может только его создатель или персонал.", ephemeral=True)
 
-        if isinstance(ctx.channel, discord.TextChannel):
+        if isinstance(ctx.channel, discord.Thread):
+            try:
+                await ctx.channel.add_user(member)
+                await _ensure_member_can_write_in_ticket(member, ctx.guild, self.db)
+                await ctx.send(f"Пользователь {member.mention} добавлен в обращение.")
+                await send_ticket_log(
+                    self.bot,
+                    self.db,
+                    title=f"Участник добавлен • #{ctx.channel.name}",
+                    color=Colors.DARK,
+                    fields=[
+                        ("Обращение", ctx.channel.mention, True),
+                        ("Добавил", ctx.author.mention, True),
+                        ("Участник", f"{member.mention} (`{member.id}`)", True),
+                    ],
+                    guild=ctx.guild,
+                )
+            except discord.Forbidden:
+                await ctx.send("Недостаточно прав для добавления участника в эту ветку.", ephemeral=True)
+            except discord.HTTPException as err:
+                logger.warning("Ошибка добавления участника в ветку %s: %s", ctx.channel.id, err)
+                await ctx.send("Не удалось добавить пользователя в обращение.", ephemeral=True)
+        elif isinstance(ctx.channel, discord.TextChannel):
             try:
                 await ctx.channel.set_permissions(member, view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
                 await _ensure_member_can_write_in_ticket(member, ctx.guild, self.db)
@@ -1614,7 +2023,28 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         if member.id == creator_id:
             return await ctx.send("Нельзя исключить автора тикета.", ephemeral=True)
 
-        if isinstance(ctx.channel, discord.TextChannel):
+        if isinstance(ctx.channel, discord.Thread):
+            try:
+                await ctx.channel.remove_user(member)
+                await ctx.send(f"Пользователь {member.mention} исключен из обращения.")
+                await send_ticket_log(
+                    self.bot,
+                    self.db,
+                    title=f"Участник исключён • #{ctx.channel.name}",
+                    color=Colors.YELLOW,
+                    fields=[
+                        ("Обращение", ctx.channel.mention, True),
+                        ("Исключил", ctx.author.mention, True),
+                        ("Участник", f"{member.mention} (`{member.id}`)", True),
+                    ],
+                    guild=ctx.guild,
+                )
+            except discord.Forbidden:
+                await ctx.send("Недостаточно прав для исключения участника из этой ветки.", ephemeral=True)
+            except discord.HTTPException as err:
+                logger.warning("Ошибка исключения участника из ветки %s: %s", ctx.channel.id, err)
+                await ctx.send("Не удалось исключить пользователя из обращения.", ephemeral=True)
+        elif isinstance(ctx.channel, discord.TextChannel):
             try:
                 await ctx.channel.set_permissions(member, overwrite=None)
                 await ctx.send(f"Пользователь {member.mention} исключен из обращения.")
@@ -2196,7 +2626,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             t.get("status") == "open"
             and t.get("dc_channel_id")
             and str(t["dc_channel_id"]).isdigit()
-            and after.guild.get_channel(int(t["dc_channel_id"])) is not None
+            and after.guild.get_channel_or_thread(int(t["dc_channel_id"])) is not None
             for t in tickets
         )
         if has_open:

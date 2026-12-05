@@ -551,6 +551,52 @@ class BridgeLogicTests(unittest.TestCase):
                     count += len(pat.findall(f.read()))
         self.assertLessEqual(count, 98, f"Too many global slash commands ({count} > 98)")
 
+    def test_ticket_modals_random_staff_and_log_channel(self):
+        async def _run():
+            import discord
+            from unittest.mock import MagicMock
+            from config import Config
+            from cogs.tickets import (
+                TICKET_TOPICS,
+                build_ticket_modal,
+                pick_random_staff_for_ticket,
+            )
+
+            self.assertEqual(Config.TICKET_LOG_CHANNEL_ID, 1578702145996456026)
+
+            for topic_key in TICKET_TOPICS:
+                modal = build_ticket_modal(topic_key, None, None)
+                payload = modal.to_components()
+                self.assertGreaterEqual(len(payload), 1)
+                self.assertLessEqual(len(payload), 5)
+
+            mod_online = MagicMock(id=101, bot=False, status=discord.Status.online)
+            mod_offline = MagicMock(id=102, bot=False, status=discord.Status.offline)
+            smm_member = MagicMock(id=103, bot=False, status=discord.Status.online)
+            spec_online = MagicMock(id=201, bot=False, status=discord.Status.online)
+
+            mod_role = MagicMock(name="Модератор")
+            mod_role.name = "Модератор"
+            mod_role.members = [mod_online, mod_offline]
+            smm_role = MagicMock(name="СММ")
+            smm_role.name = "СММ"
+            smm_role.members = [smm_member]
+            spec_role = MagicMock(name="Спек")
+            spec_role.name = "Спек"
+            spec_role.members = [spec_online, mod_online]
+
+            guild = MagicMock()
+            role_map = {Config.MOD_ROLE_IDS[0]: mod_role}
+            if len(Config.MOD_ROLE_IDS) > 1:
+                role_map[Config.MOD_ROLE_IDS[1]] = smm_role
+            guild.get_role.side_effect = lambda rid: role_map.get(rid)
+
+            picked_mod, picked_spec = pick_random_staff_for_ticket(guild, spec_role, exclude_user_id=999)
+            self.assertEqual(picked_mod, mod_online)
+            self.assertEqual(picked_spec, spec_online)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

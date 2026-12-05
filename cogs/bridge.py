@@ -3176,7 +3176,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed = AG.embed(
             title="Состояние серверов",
             description="\n\n".join(lines),
-            color=Colors.PRIMARY,
+            color=Colors.DARK,
             footer=f"Онлайн: {up_count}/{len(nodes)} • Общая RAM: {_fmt_size(total_mem_mb)}",
         )
         await ctx.send(embed=embed)
