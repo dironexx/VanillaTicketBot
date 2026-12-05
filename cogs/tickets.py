@@ -1156,7 +1156,7 @@ async def _ensure_parent_allows_thread_messages(
     parent_channel: discord.TextChannel,
     guild: discord.Guild,
 ) -> None:
-    """Гарантирует, что на канале поддержки включено право писать в ветках (send_messages_in_threads)."""
+    """Гарантирует права писать в ветках на канале поддержки и видимость всех веток для роли 1472586015259496519."""
     if not guild.me or not parent_channel.permissions_for(guild.me).manage_roles:
         return
     try:
@@ -1180,10 +1180,11 @@ async def _ensure_parent_allows_thread_messages(
         if v_role:
             try:
                 v_ow = parent_channel.overwrites_for(v_role)
-                if v_ow.send_messages_in_threads is False or v_ow.read_message_history is False or v_ow.attach_files is False:
+                if v_ow.send_messages_in_threads is not True or v_ow.read_message_history is not True or v_ow.attach_files is not True:
                     v_ow.send_messages_in_threads = True
                     v_ow.read_message_history = True
                     v_ow.attach_files = True
+                    v_ow.embed_links = True
                     await parent_channel.set_permissions(
                         v_role,
                         overwrite=v_ow,
@@ -1191,6 +1192,27 @@ async def _ensure_parent_allows_thread_messages(
                     )
             except (discord.Forbidden, discord.HTTPException):
                 pass
+
+    sup_role_id = getattr(Config, "TICKET_SUPERVISOR_ROLE_ID", 0)
+    if sup_role_id:
+        sup_role = guild.get_role(sup_role_id)
+        if sup_role:
+            try:
+                s_ow = parent_channel.overwrites_for(sup_role)
+                if s_ow.manage_threads is not True or s_ow.view_channel is not True or s_ow.send_messages_in_threads is not True:
+                    s_ow.view_channel = True
+                    s_ow.manage_threads = True
+                    s_ow.send_messages_in_threads = True
+                    s_ow.read_message_history = True
+                    s_ow.attach_files = True
+                    s_ow.embed_links = True
+                    await parent_channel.set_permissions(
+                        sup_role,
+                        overwrite=s_ow,
+                        reason="Доступ роли 1472586015259496519 ко всем веткам тикетов",
+                    )
+            except (discord.Forbidden, discord.HTTPException) as err:
+                logger.debug("Не удалось выдать доступ роли %s к веткам: %s", sup_role_id, err)
 
 
 async def create_ticket_channel(
@@ -1283,6 +1305,21 @@ async def create_ticket_channel(
                     logger.debug("Не удалось добавить %s в ветку %s: %s", member_to_add.id, ticket_thread.id, add_err)
 
         await _ensure_member_can_write_in_ticket(user, guild, db)
+        if guild.me and parent_channel.permissions_for(guild.me).manage_roles:
+            if not parent_channel.permissions_for(user).send_messages_in_threads:
+                try:
+                    u_ow = parent_channel.overwrites_for(user)
+                    u_ow.send_messages_in_threads = True
+                    u_ow.read_message_history = True
+                    u_ow.attach_files = True
+                    u_ow.embed_links = True
+                    await parent_channel.set_permissions(
+                        user,
+                        overwrite=u_ow,
+                        reason="Персональное разрешение писать в своей ветке тикета",
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
 
         desc = f"Здравствуйте, **{user.display_name}**! Ваше обращение принято в работу."
         if not form_answers:

@@ -206,6 +206,7 @@ class Config:
     ]
     SPEC_ROLE_ID: int = _env_int("SPEC_ROLE_ID", 1563526341742297158)
     BUILDER_ROLE_ID: int = _env_int("BUILDER_ROLE_ID", 1549710814192341033)
+    TICKET_SUPERVISOR_ROLE_ID: int = _env_int("TICKET_SUPERVISOR_ROLE_ID", 1472586015259496519)
 
     # Роль для пинга в тикетах (вместо СММ)
     TICKET_PING_ROLE_ID: int = _env_int("TICKET_PING_ROLE_ID", 1563526341742297158)

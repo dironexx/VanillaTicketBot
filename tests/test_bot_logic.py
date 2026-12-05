@@ -632,6 +632,20 @@ class BridgeLogicTests(unittest.TestCase):
             ctx2.send.assert_called_once()
             self.assertIn("корректный", ctx2.send.call_args.args[0])
 
+            # 2b. _run_mc_punishment builds embed cleanly when Pterodactyl succeeds
+            ctx2_ok = MagicMock()
+            ctx2_ok.author = ctx2.author
+            ctx2_ok.guild = ctx2.guild
+            ctx2_ok.interaction = None
+            ctx2_ok.send = AsyncMock()
+            bridge._send_pterodactyl_command = AsyncMock(return_value=(True, ""))
+            bridge.db.get_linked_uuid = MagicMock(return_value=None)
+            await bridge._run_mc_punishment(ctx2_ok, "ban", "Minecraft • Бан игрока", "Steve", "1d читы")
+            ctx2_ok.send.assert_called_once()
+            sent_emb = ctx2_ok.send.call_args.kwargs["embed"]
+            self.assertEqual(sent_emb.title, "Minecraft • Бан игрока")
+            self.assertGreaterEqual(len(sent_emb.fields), 2)
+
             # 3. close_cmd rejects third-party user in ticket
             t_cog = TicketsCog.__new__(TicketsCog)
             t_cog.bot = MagicMock()

@@ -3074,11 +3074,12 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             title=action_title,
             description=f"Команда отправлена на прокси: `{full_cmd}`",
             color=embed_color,
-            fields=fields,
             thumbnail=thumb_url,
             footer="Vanilla Land • Прокси-модерация",
             footer_icon=guild_icon,
         )
+        for f_name, f_val, f_inline in fields:
+            embed.add_field(name=f_name, value=f_val, inline=f_inline)
         await ctx.send(embed=embed)
         from design import send_punishment_log
         await send_punishment_log(self.bot, embed)
@@ -3129,11 +3130,12 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             title=action_title,
             description=f"Команда отправлена на прокси: `{full_cmd}`",
             color=embed_color,
-            fields=fields,
             thumbnail=thumb_url,
             footer="Vanilla Land • Прокси-модерация",
             footer_icon=guild_icon,
         )
+        for f_name, f_val, f_inline in fields:
+            embed.add_field(name=f_name, value=f_val, inline=f_inline)
         await interaction.followup.send(embed=embed)
         from design import send_punishment_log
         await send_punishment_log(self.bot, embed)
