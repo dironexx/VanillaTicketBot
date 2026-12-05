@@ -185,6 +185,7 @@ class Config:
     # Каналы для логов и оповещений
     LOG_CHANNEL_ID: int = _env_int("LOG_CHANNEL_ID", 0)
     TICKET_LOG_CHANNEL_ID: int = _env_int("TICKET_LOG_CHANNEL_ID", 1578702145996456026)
+    PUNISHMENT_LOG_CHANNEL_ID: int = _env_int("PUNISHMENT_LOG_CHANNEL_ID", 1578706981697495040)
     ADMIN_LOG_CHANNEL_ID: int = _env_int("ADMIN_LOG_CHANNEL_ID", 0)
     ALTS_ALERT_CHANNEL_ID: int = _env_int("ALTS_ALERT_CHANNEL_ID", 0)
 

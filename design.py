@@ -271,3 +271,21 @@ class RulesLinkView(ui.View):
                     url=Config.TELEGRAM_URL,
                 )
             )
+
+
+async def send_punishment_log(bot: discord.Client, embed: discord.Embed) -> None:
+    """Отправляет карточку наказания (Discord или Minecraft прокси) в канал логов наказаний."""
+    ch_id = getattr(Config, "PUNISHMENT_LOG_CHANNEL_ID", 0)
+    if not ch_id:
+        return
+    ch = bot.get_channel(ch_id)
+    if ch is None:
+        try:
+            ch = await bot.fetch_channel(ch_id)
+        except Exception:
+            ch = None
+    if isinstance(ch, discord.TextChannel):
+        try:
+            await ch.send(embed=embed)
+        except Exception:
+            pass

@@ -3058,38 +3058,177 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             footer_icon=guild_icon,
         )
         await ctx.send(embed=embed)
+        from design import send_punishment_log
+        await send_punishment_log(self.bot, embed)
 
-    @commands.command(name="mban", description="Забанить игрока на сервере Minecraft")
-    async def mban_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "ban", "Minecraft • Бан игрока", target, reason)
+    async def _execute_mc_punishment_from_modal(
+        self,
+        interaction: discord.Interaction,
+        mc_cmd: str,
+        action_title: str,
+        target: str,
+        duration: str = "",
+        reason: str = "",
+    ):
+        clean_target = (target or "").strip()
+        if not clean_target or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
+            return await interaction.followup.send("Укажите корректный никнейм игрока или IP-адрес.", ephemeral=True)
+
+        parts = []
+        clean_dur = (duration or "").strip()
+        if clean_dur and clean_dur.lower() not in ("навсегда", "perm", "permanent", "—"):
+            parts.append(clean_dur)
+        clean_reason = re.sub(r"[\r\n]+", " ", (reason or "")).strip()[:160]
+        if clean_reason:
+            parts.append(clean_reason)
+        clean_args = " ".join(parts).strip()[:200]
+        full_cmd = f"{mc_cmd} {clean_target}" + (f" {clean_args}" if clean_args else "")
+
+        ok, err_msg = await self._send_pterodactyl_command(full_cmd)
+        if not ok:
+            return await interaction.followup.send(err_msg, ephemeral=True)
+
+        is_unpunish = mc_cmd in ("unban", "unbanip", "unmute", "unmuteip")
+        is_mute = mc_cmd in ("mute", "muteip")
+        embed_color = Colors.GREEN if is_unpunish else (Colors.YELLOW if is_mute else Colors.RED)
+        is_ip = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", clean_target)) or ":" in clean_target
+
+        fields = [
+            ("IP-адрес" if is_ip else "Игрок", f"`{clean_target}`", True),
+            ("Снял" if is_unpunish else "Выдал", interaction.user.mention, True),
+        ]
+        if clean_args:
+            fields.append(("Комментарий" if is_unpunish else "Срок и причина", clean_args, False))
+
+        guild_icon = interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None
+        thumb_url = None if is_ip else get_skin_avatar_url(clean_target, None, self.db)
+
+        embed = AG.embed(
+            title=action_title,
+            description=f"Команда отправлена на прокси: `{full_cmd}`",
+            color=embed_color,
+            fields=fields,
+            thumbnail=thumb_url,
+            footer="Vanilla Land • Прокси-модерация",
+            footer_icon=guild_icon,
+        )
+        await interaction.followup.send(embed=embed)
+        from design import send_punishment_log
+        await send_punishment_log(self.bot, embed)
+
+    def _build_proxy_punish_modal(self, mc_cmd: str, action_title: str) -> discord.ui.Modal:
+        bridge = self
+        is_unpunish = mc_cmd in ("unban", "unbanip", "unmute", "unmuteip")
+
+        class ProxyPunishModal(discord.ui.Modal, title=action_title[:45]):
+            target_label = discord.ui.Label(
+                text="Ник игрока или IP",
+                description="Укажите точный никнейм в Minecraft или IP-адрес.",
+                component=discord.ui.TextInput(placeholder="Например: Steve", max_length=64, required=True),
+            )
+
+            def __init__(self):
+                super().__init__()
+                self.duration_label: Optional[discord.ui.Label] = None
+                self.custom_dur_label: Optional[discord.ui.Label] = None
+                if not is_unpunish:
+                    self.duration_label = discord.ui.Label(
+                        text="Срок наказания",
+                        component=discord.ui.RadioGroup(
+                            options=[
+                                discord.RadioGroupOption(label="30 минут", value="30m"),
+                                discord.RadioGroupOption(label="1 час", value="1h", default=(mc_cmd in ("mute", "muteip"))),
+                                discord.RadioGroupOption(label="12 часов", value="12h"),
+                                discord.RadioGroupOption(label="1 день", value="1d"),
+                                discord.RadioGroupOption(label="Навсегда", value="Навсегда", default=(mc_cmd in ("ban", "banip"))),
+                            ],
+                            required=False,
+                        ),
+                    )
+                    self.custom_dur_label = discord.ui.Label(
+                        text="Свой срок (если нужен другой)",
+                        description="Например: 3d, 7d, 2w. Перебивает выбор выше.",
+                        component=discord.ui.TextInput(placeholder="Необязательно", max_length=20, required=False),
+                    )
+                    self.add_item(self.duration_label)
+                    self.add_item(self.custom_dur_label)
+
+                self.reason_label = discord.ui.Label(
+                    text="Причина" if not is_unpunish else "Комментарий",
+                    description="Будет указана в наказании и в логах.",
+                    component=discord.ui.TextInput(placeholder="Укажите причину...", max_length=160, required=False),
+                )
+                self.add_item(self.reason_label)
+
+            async def on_submit(self, interaction: discord.Interaction):
+                await interaction.response.defer()
+                target_val = (self.target_label.component.value or "").strip()  # type: ignore[union-attr]
+                dur_val = ""
+                if self.custom_dur_label and self.custom_dur_label.component.value:  # type: ignore[union-attr]
+                    dur_val = self.custom_dur_label.component.value.strip()  # type: ignore[union-attr]
+                elif self.duration_label and self.duration_label.component.value:  # type: ignore[union-attr]
+                    dur_val = str(self.duration_label.component.value).strip()  # type: ignore[union-attr]
+                reason_val = (self.reason_label.component.value or "").strip()  # type: ignore[union-attr]
+                await bridge._execute_mc_punishment_from_modal(
+                    interaction, mc_cmd, action_title, target_val, dur_val, reason_val
+                )
+
+        return ProxyPunishModal()
+
+    async def _handle_mc_punish_cmd(
+        self,
+        ctx: commands.Context,
+        mc_cmd: str,
+        action_title: str,
+        target: Optional[str],
+        reason: Optional[str],
+    ):
+        if not is_mod_or_admin(ctx):
+            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
+        if not target:
+            if ctx.interaction and not ctx.interaction.response.is_done():
+                return await ctx.interaction.response.send_modal(self._build_proxy_punish_modal(mc_cmd, action_title))
+            return await ctx.send(
+                f"Укажите ник/IP (`!{ctx.command.name} <ник> [причина]`) или используйте `/{ctx.command.name}` для формы.",
+                ephemeral=True,
+            )
+        await self._run_mc_punishment(ctx, mc_cmd, action_title, target, reason)
+
+    @commands.hybrid_command(name="mban", description="Забанить игрока на сервере Minecraft (форма если без аргументов)")
+    @app_commands.describe(target="Никнейм или IP (если не указать — откроется форма)", reason="Срок и причина")
+    async def mban_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "ban", "Minecraft • Бан игрока", target, reason)
 
     @commands.command(name="mbanip", description="Забанить игрока/IP по IP-адресу на сервере Minecraft")
-    async def mbanip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "banip", "Minecraft • Бан по IP", target, reason)
+    async def mbanip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "banip", "Minecraft • Бан по IP", target, reason)
 
-    @commands.command(name="munban", description="Разбанить игрока на сервере Minecraft")
-    async def munban_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "unban", "Minecraft • Разбан игрока", target, reason)
+    @commands.hybrid_command(name="munban", description="Разбанить игрока на сервере Minecraft (форма если без аргументов)")
+    @app_commands.describe(target="Никнейм или IP (если не указать — откроется форма)", reason="Комментарий")
+    async def munban_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "unban", "Minecraft • Разбан игрока", target, reason)
 
     @commands.command(name="munbanip", description="Снять бан по IP на сервере Minecraft")
-    async def munbanip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "unbanip", "Minecraft • Разбан по IP", target, reason)
+    async def munbanip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "unbanip", "Minecraft • Разбан по IP", target, reason)
 
-    @commands.command(name="mmute", description="Замутить игрока на сервере Minecraft")
-    async def mmute_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "mute", "Minecraft • Мут игрока", target, reason)
+    @commands.hybrid_command(name="mmute", description="Замутить игрока на сервере Minecraft (форма если без аргументов)")
+    @app_commands.describe(target="Никнейм или IP (если не указать — откроется форма)", reason="Срок и причина")
+    async def mmute_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "mute", "Minecraft • Мут игрока", target, reason)
 
     @commands.command(name="mmuteip", description="Замутить игрока/IP по IP-адресу на сервере Minecraft")
-    async def mmuteip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "muteip", "Minecraft • Мут по IP", target, reason)
+    async def mmuteip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "muteip", "Minecraft • Мут по IP", target, reason)
 
-    @commands.command(name="munmute", description="Размутить игрока на сервере Minecraft")
-    async def munmute_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "unmute", "Minecraft • Размут игрока", target, reason)
+    @commands.hybrid_command(name="munmute", description="Размутить игрока на сервере Minecraft (форма если без аргументов)")
+    @app_commands.describe(target="Никнейм или IP (если не указать — откроется форма)", reason="Комментарий")
+    async def munmute_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "unmute", "Minecraft • Размут игрока", target, reason)
 
     @commands.command(name="munmuteip", description="Снять мут по IP на сервере Minecraft")
-    async def munmuteip_cmd(self, ctx: commands.Context, target: str, *, reason: Optional[str] = None):
-        await self._run_mc_punishment(ctx, "unmuteip", "Minecraft • Размут по IP", target, reason)
+    async def munmuteip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
+        await self._handle_mc_punish_cmd(ctx, "unmuteip", "Minecraft • Размут по IP", target, reason)
 
     @commands.hybrid_command(
         name="nodes",

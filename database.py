@@ -189,7 +189,15 @@ class DatabaseManager:
                 user_name TEXT NOT NULL,
                 last_activity TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                ticket_num INTEGER
+                ticket_num INTEGER,
+                topic TEXT,
+                assigned_mod_id INTEGER,
+                assigned_spec_id INTEGER,
+                claimed_by_id INTEGER,
+                log_message_id INTEGER,
+                sla_stage INTEGER DEFAULT 0,
+                staff_replied INTEGER DEFAULT 0,
+                form_summary TEXT
             )
         """)
         conn.execute("""
@@ -469,8 +477,20 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("PRAGMA table_info(active_tickets)")
             at_cols = {row[1] for row in cursor.fetchall()}
-            if at_cols and "ticket_num" not in at_cols:
-                conn.execute("ALTER TABLE active_tickets ADD COLUMN ticket_num INTEGER")
+            if at_cols:
+                for col_name, col_type in (
+                    ("ticket_num", "INTEGER"),
+                    ("topic", "TEXT"),
+                    ("assigned_mod_id", "INTEGER"),
+                    ("assigned_spec_id", "INTEGER"),
+                    ("claimed_by_id", "INTEGER"),
+                    ("log_message_id", "INTEGER"),
+                    ("sla_stage", "INTEGER DEFAULT 0"),
+                    ("staff_replied", "INTEGER DEFAULT 0"),
+                    ("form_summary", "TEXT"),
+                ):
+                    if col_name not in at_cols:
+                        conn.execute(f"ALTER TABLE active_tickets ADD COLUMN {col_name} {col_type}")
             conn.commit()
         except Exception as mig_err:
             logging.getLogger('VanillaBot.DB').debug('Auto-migration active_tickets note: %s', mig_err)
@@ -639,6 +659,69 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("SELECT dc_channel_id, user_id, user_name, last_activity, created_at FROM active_tickets")
             return cursor.fetchall()
+
+    _TICKET_META_COLS = (
+        "dc_channel_id, user_id, user_name, last_activity, created_at, ticket_num, "
+        "topic, assigned_mod_id, assigned_spec_id, claimed_by_id, log_message_id, "
+        "sla_stage, staff_replied, form_summary"
+    )
+
+    @staticmethod
+    def _row_to_ticket_meta(row: Optional[tuple]) -> Optional[dict]:
+        if not row:
+            return None
+        keys = (
+            "dc_channel_id", "user_id", "user_name", "last_activity", "created_at", "ticket_num",
+            "topic", "assigned_mod_id", "assigned_spec_id", "claimed_by_id", "log_message_id",
+            "sla_stage", "staff_replied", "form_summary",
+        )
+        return dict(zip(keys, row))
+
+    def update_ticket_meta(self, dc_channel_id: int, **fields) -> None:
+        allowed = {
+            "topic", "assigned_mod_id", "assigned_spec_id", "claimed_by_id",
+            "log_message_id", "sla_stage", "staff_replied", "form_summary",
+        }
+        updates = [(k, v) for k, v in fields.items() if k in allowed]
+        if not updates:
+            return
+        set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
+        params = [v for _, v in updates] + [dc_channel_id]
+        with self._get_connection() as conn:
+            conn.execute(f"UPDATE active_tickets SET {set_clause} WHERE dc_channel_id = ?", params)
+            conn.commit()
+
+    def get_ticket_meta(self, dc_channel_id: int) -> Optional[dict]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT {self._TICKET_META_COLS} FROM active_tickets WHERE dc_channel_id = ?", (dc_channel_id,))
+            return self._row_to_ticket_meta(cursor.fetchone())
+
+    def get_ticket_by_log_message(self, log_message_id: int) -> Optional[dict]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT {self._TICKET_META_COLS} FROM active_tickets WHERE log_message_id = ?", (log_message_id,))
+            return self._row_to_ticket_meta(cursor.fetchone())
+
+    def get_staff_open_ticket_counts(self) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT assigned_mod_id, assigned_spec_id, claimed_by_id FROM active_tickets")
+            for mod_id, spec_id, claimed_id in cursor.fetchall():
+                for uid in {mod_id, spec_id, claimed_id}:
+                    if uid:
+                        counts[int(uid)] = counts.get(int(uid), 0) + 1
+        return counts
+
+    def get_tickets_for_sla(self) -> list[dict]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"SELECT {self._TICKET_META_COLS} FROM active_tickets "
+                "WHERE claimed_by_id IS NULL AND COALESCE(staff_replied, 0) = 0 AND COALESCE(sla_stage, 0) < 2"
+            )
+            return [self._row_to_ticket_meta(r) for r in cursor.fetchall() if r]
 
     def get_ticket_user_id(self, dc_channel_id: int) -> Optional[int]:
         with self._get_connection() as conn:

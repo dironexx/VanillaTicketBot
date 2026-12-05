@@ -11,7 +11,7 @@ from discord.ext import commands, tasks
 
 from config import Config
 from database import DatabaseManager
-from design import AG, Colors
+from design import AG, Colors, send_punishment_log
 from cogs.verification import get_mute_role, get_all_mute_roles, sync_mute_role_channel
 
 logger = logging.getLogger("VanillaBot.Moderation")
@@ -259,6 +259,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=target.display_avatar.url,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- UNMUTE ---
     @commands.hybrid_command(name="unmute", aliases=["размут"], description="Снять мут")
@@ -320,6 +321,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=target.display_avatar.url,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- KICK ---
     @commands.hybrid_command(name="kick", aliases=["кик"], description="Выгнать пользователя")
@@ -363,6 +365,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=target.display_avatar.url,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- BAN ---
     @commands.hybrid_command(name="ban", aliases=["бан"], description="Заблокировать пользователя")
@@ -426,6 +429,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=member_to_ban.display_avatar.url if member_to_ban else None,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- UNBAN ---
     @commands.hybrid_command(name="unban", aliases=["разбан"], description="Разблокировать по Discord ID")
@@ -464,6 +468,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=ban_entry.user.display_avatar.url,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- CLEAR ---
     @commands.hybrid_command(name="clear", aliases=["очистить", "purge", "clean"], description="Очистить сообщения в канале")
@@ -690,6 +695,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 icon=target.display_avatar.url,
             )
             await ctx.send(embed=embed)
+            await send_punishment_log(self.bot, embed)
         except discord.Forbidden:
             await ctx.send("У бота нет прав перемещать участников (Move Members).", ephemeral=True)
 
@@ -759,6 +765,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
             icon=target.display_avatar.url,
         )
         await ctx.send(embed=embed)
+        await send_punishment_log(self.bot, embed)
 
     # --- КОМАНДА /automod (ВКЛЮЧЕНИЕ / ВЫКЛЮЧЕНИЕ АВТОМОДЕРАЦИИ) ---
     @commands.hybrid_command(
