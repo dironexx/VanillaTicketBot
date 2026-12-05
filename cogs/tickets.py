@@ -1123,6 +1123,47 @@ def pick_random_staff_for_ticket(
     return picked_mod, picked_spec
 
 
+async def _ensure_parent_allows_thread_messages(
+    parent_channel: discord.TextChannel,
+    guild: discord.Guild,
+) -> None:
+    """Гарантирует, что на канале поддержки включено право писать в ветках (send_messages_in_threads)."""
+    if not guild.me or not parent_channel.permissions_for(guild.me).manage_roles:
+        return
+    try:
+        ow = parent_channel.overwrites_for(guild.default_role)
+        if ow.send_messages_in_threads is not True or ow.read_message_history is not True or ow.attach_files is not True:
+            ow.send_messages_in_threads = True
+            ow.read_message_history = True
+            ow.attach_files = True
+            ow.embed_links = True
+            await parent_channel.set_permissions(
+                guild.default_role,
+                overwrite=ow,
+                reason="Разрешение участникам писать в приватных ветках тикетов",
+            )
+    except (discord.Forbidden, discord.HTTPException) as err:
+        logger.debug("Не удалось обновить права веток для @everyone на %s: %s", parent_channel.id, err)
+
+    v_role_id = getattr(Config, "VERIFIED_ROLE_ID", 0)
+    if v_role_id:
+        v_role = guild.get_role(v_role_id)
+        if v_role:
+            try:
+                v_ow = parent_channel.overwrites_for(v_role)
+                if v_ow.send_messages_in_threads is False or v_ow.read_message_history is False or v_ow.attach_files is False:
+                    v_ow.send_messages_in_threads = True
+                    v_ow.read_message_history = True
+                    v_ow.attach_files = True
+                    await parent_channel.set_permissions(
+                        v_role,
+                        overwrite=v_ow,
+                        reason="Разрешение верифицированным писать в ветках тикетов",
+                    )
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+
 async def create_ticket_channel(
     guild: discord.Guild,
     user: discord.Member,
@@ -1163,6 +1204,8 @@ async def create_ticket_channel(
             parent_channel = fallback_channel
         if not parent_channel:
             return None, "Не найден канал поддержки (`PANEL_CHANNEL_ID`) для создания ветки тикета."
+
+        await _ensure_parent_allows_thread_messages(parent_channel, guild)
 
         topic_meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["help"])
         topic_label = topic_override_label or topic_meta["label"]
@@ -2306,6 +2349,10 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                 spec_role = await get_or_create_spec_role(guild, self.db)
                 if spec_role:
                     await sync_spec_role_to_tickets(guild, spec_role, self.db)
+                if getattr(Config, "PANEL_CHANNEL_ID", 0):
+                    p_ch = guild.get_channel(Config.PANEL_CHANNEL_ID)
+                    if isinstance(p_ch, discord.TextChannel):
+                        await _ensure_parent_allows_thread_messages(p_ch, guild)
             except Exception as e:
                 logger.debug("Ошибка авто-инициализации в %s: %s", guild.name, e)
 
