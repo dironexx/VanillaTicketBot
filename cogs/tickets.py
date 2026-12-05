@@ -759,8 +759,12 @@ class InsideTicketView(ui.View):
 
     @ui.button(label="Передать", style=discord.ButtonStyle.secondary, custom_id="persistent_transfer_btn")
     async def transfer_ticket(self, interaction: discord.Interaction, button: ui.Button):
-        if not is_mod_or_admin(interaction) or not isinstance(interaction.user, discord.Member):
-            return await _safe_send_interaction(interaction, "Передавать тикет может только персонал.", ephemeral=True)
+        if not isinstance(interaction.user, discord.Member) or not _can_transfer_ticket(interaction.user, interaction.guild):
+            return await _safe_send_interaction(
+                interaction,
+                "Передавать тикет могут только модераторы и администраторы (спекам передача недоступна).",
+                ephemeral=True,
+            )
         if not interaction.guild or not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
             return await _safe_send_interaction(interaction, "Команда доступна только внутри тикета.", ephemeral=True)
 
@@ -977,6 +981,23 @@ def build_ticket_log_embed(
     return embed
 
 
+def _can_transfer_ticket(member: discord.Member, guild: Optional[discord.Guild]) -> bool:
+    """Передавать тикет могут только модераторы/админы (роль Спек передавать не может)."""
+    if member.guild_permissions.administrator or (guild and member.id == guild.owner_id):
+        return True
+    user_role_ids = {r.id for r in member.roles}
+    for rid in getattr(Config, "ADMIN_ROLE_IDS", []):
+        if rid in user_role_ids:
+            return True
+    for rid in Config.MOD_ROLE_IDS:
+        if rid in user_role_ids:
+            r = guild.get_role(rid) if guild else None
+            if r and any(w in r.name.lower() for w in ("смм", "smm")):
+                continue
+            return True
+    return False
+
+
 async def transfer_ticket_staff(
     bot: commands.Bot,
     db: DatabaseManager,
@@ -984,18 +1005,20 @@ async def transfer_ticket_staff(
     channel: TicketChannel,
     actor: discord.Member,
 ) -> tuple[bool, str]:
-    """Передаёт тикет другому модератору/спеку и останавливает SLA-таймер автозамены."""
+    """Передаёт тикет другому модератору/спеку, кикает старых ответственных с ветки и останавливает SLA."""
     meta = await _async_db_call(db.get_ticket_meta, channel.id)
     if not meta:
         return False, "Обращение не найдено среди активных тикетов."
 
+    old_mod_id = meta.get("assigned_mod_id")
+    old_spec_id = meta.get("assigned_spec_id")
     spec_role = await get_or_create_spec_role(guild, db)
     open_counts = await _async_db_call(db.get_staff_open_ticket_counts)
     exclude_ids = {actor.id}
-    if meta.get("assigned_mod_id"):
-        exclude_ids.add(int(meta["assigned_mod_id"]))
-    if meta.get("assigned_spec_id"):
-        exclude_ids.add(int(meta["assigned_spec_id"]))
+    if old_mod_id:
+        exclude_ids.add(int(old_mod_id))
+    if old_spec_id:
+        exclude_ids.add(int(old_spec_id))
 
     author_id = int(meta.get("user_id") or 0)
     new_mod, new_spec = pick_random_staff_for_ticket(
@@ -1016,8 +1039,8 @@ async def transfer_ticket_staff(
     if not new_mod and not new_spec:
         return False, "Не удалось найти другого свободного модератора или спека."
 
-    new_mod_id = new_mod.id if new_mod else meta.get("assigned_mod_id")
-    new_spec_id = new_spec.id if new_spec else meta.get("assigned_spec_id")
+    new_mod_id = new_mod.id if new_mod else old_mod_id
+    new_spec_id = new_spec.id if new_spec else old_spec_id
     # При передаче останавливаем SLA-таймер (staff_replied=1, sla_stage=2)
     await _async_db_call(
         db.update_ticket_meta,
@@ -1029,11 +1052,17 @@ async def transfer_ticket_staff(
     )
 
     if isinstance(channel, discord.Thread):
-        if actor.id != author_id:
-            try:
-                await channel.remove_user(actor)
-            except discord.HTTPException:
-                pass
+        keep_ids = {author_id}
+        if new_mod_id:
+            keep_ids.add(int(new_mod_id))
+        if new_spec_id:
+            keep_ids.add(int(new_spec_id))
+        for old_uid in {actor.id, old_mod_id, old_spec_id}:
+            if old_uid and int(old_uid) not in keep_ids:
+                try:
+                    await channel.remove_user(discord.Object(id=int(old_uid)))
+                except discord.HTTPException:
+                    pass
         for m_add in (new_mod, new_spec):
             if m_add is not None:
                 try:
@@ -2479,7 +2508,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
     @tasks.loop(minutes=5)
     async def ticket_sla_task(self):
-        """SLA-контроль: через 20 мин повторный пинг, через 35 мин автосмена модера и спека."""
+        """SLA-контроль: через 2 часа повторный пинг, через 4 часа автосмена и кик старых ответственных."""
         try:
             sla_rows = await _async_db_call(self.db.get_tickets_for_sla)
         except sqlite3.Error as err:
@@ -2503,12 +2532,17 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                         channel = g.get_channel_or_thread(ch_id)
                         if channel is not None:
                             break
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(ch_id)
+                    except (discord.NotFound, discord.HTTPException):
+                        continue
                 if not isinstance(channel, (discord.TextChannel, discord.Thread)) or (
                     isinstance(channel, discord.Thread) and channel.archived
                 ):
                     continue
 
-                if stage == 0 and elapsed_min >= 60:
+                if stage == 0 and elapsed_min >= 120:
                     pings = []
                     if meta.get("assigned_mod_id"):
                         pings.append(f"<@{meta['assigned_mod_id']}>")
@@ -2516,28 +2550,31 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                         pings.append(f"<@{meta['assigned_spec_id']}>")
                     if pings:
                         await channel.send(
-                            f"{' '.join(pings)} — обращение ожидает ответа персонала уже 1 час."
+                            f"{' '.join(pings)} — обращение ожидает ответа персонала уже 2 часа."
                         )
                     await _async_db_call(self.db.update_ticket_meta, ch_id, sla_stage=1)
 
-                elif stage == 1 and elapsed_min >= 120:
+                elif stage == 1 and elapsed_min >= 240:
+                    old_mod_id = meta.get("assigned_mod_id")
+                    old_spec_id = meta.get("assigned_spec_id")
+                    author_id = int(meta.get("user_id") or 0)
                     spec_role = await get_or_create_spec_role(channel.guild, self.db)
                     open_counts = await _async_db_call(self.db.get_staff_open_ticket_counts)
                     exclude_ids: set[int] = set()
-                    if meta.get("assigned_mod_id"):
-                        exclude_ids.add(int(meta["assigned_mod_id"]))
-                    if meta.get("assigned_spec_id"):
-                        exclude_ids.add(int(meta["assigned_spec_id"]))
+                    if old_mod_id:
+                        exclude_ids.add(int(old_mod_id))
+                    if old_spec_id:
+                        exclude_ids.add(int(old_spec_id))
 
                     new_mod, new_spec = pick_random_staff_for_ticket(
                         channel.guild,
                         spec_role,
-                        int(meta.get("user_id") or 0),
+                        author_id,
                         open_counts=open_counts,
                         exclude_ids=exclude_ids,
                     )
-                    new_mod_id = new_mod.id if new_mod else meta.get("assigned_mod_id")
-                    new_spec_id = new_spec.id if new_spec else meta.get("assigned_spec_id")
+                    new_mod_id = new_mod.id if new_mod else old_mod_id
+                    new_spec_id = new_spec.id if new_spec else old_spec_id
                     await _async_db_call(
                         self.db.update_ticket_meta,
                         ch_id,
@@ -2547,6 +2584,17 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                     )
 
                     if isinstance(channel, discord.Thread):
+                        keep_ids = {author_id}
+                        if new_mod_id:
+                            keep_ids.add(int(new_mod_id))
+                        if new_spec_id:
+                            keep_ids.add(int(new_spec_id))
+                        for old_uid in (old_mod_id, old_spec_id):
+                            if old_uid and int(old_uid) not in keep_ids:
+                                try:
+                                    await channel.remove_user(discord.Object(id=int(old_uid)))
+                                except discord.HTTPException:
+                                    pass
                         for m_add in (new_mod, new_spec):
                             if m_add is not None:
                                 try:
@@ -2557,7 +2605,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                     new_pings = " ".join(m.mention for m in (new_mod, new_spec) if m is not None)
                     if new_pings:
                         await channel.send(
-                            f"Ответственные не ответили в течение 2 часов — назначены новые: {new_pings}."
+                            f"Ответственные не ответили в течение 4 часов — назначены новые: {new_pings}."
                         )
 
                     if meta.get("log_message_id"):
@@ -2589,8 +2637,11 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
     @commands.command(name="transfer", aliases=["передать", "передать_тикет"])
     async def transfer_ticket_cmd(self, ctx: commands.Context):
-        if not is_mod_or_admin(ctx) or not isinstance(ctx.author, discord.Member):
-            return await ctx.send("Передавать тикет может только персонал сервера.", ephemeral=True)
+        if not isinstance(ctx.author, discord.Member) or not _can_transfer_ticket(ctx.author, ctx.guild):
+            return await ctx.send(
+                "Передавать тикет могут только модераторы и администраторы (спекам передача недоступна).",
+                ephemeral=True,
+            )
         if not ctx.guild or not isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
             return await ctx.send("Команда доступна только внутри активного тикета.", ephemeral=True)
         if not await _async_db_call(self.db.is_ticket_channel, ctx.channel.id):
