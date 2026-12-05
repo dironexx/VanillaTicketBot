@@ -3320,6 +3320,73 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         )
         await ctx.send(embed=embed)
 
+    # --- КОМАНДА /coords ИЛИ !coords (КООРДИНАТЫ ПОСЛЕДНЕЙ СМЕРТИ В ЛС) ---
+    @commands.hybrid_command(
+        name="coords",
+        aliases=["координаты", "death_coords", "смерть_координаты"],
+        description="Получить координаты последней смерти в ЛС бота",
+    )
+    @app_commands.describe(player_name="Ник игрока (опционально)")
+    async def coords_cmd(self, ctx: commands.Context, player_name: Optional[str] = None):
+        if ctx.interaction:
+            await ctx.defer(ephemeral=True)
+
+        if ctx.message:
+            try:
+                await ctx.message.delete()
+            except Exception as suppressed_exc:
+                logger.debug("Bridge non-fatal operation suppressed: %s", suppressed_exc)
+
+        target = (player_name or ctx.author.display_name).strip()
+        data = self.db.get_death_coords(target)
+        if not data and player_name is None:
+            data = self.db.get_death_coords(ctx.author.name)
+
+        if not data:
+            msg = f"Для игрока **{target}** не найдено сохранённых координат последней гибели."
+            try:
+                return await ctx.author.send(msg)
+            except discord.Forbidden:
+                return await ctx.send(f"{ctx.author.mention}, {msg}", delete_after=6)
+
+        world_names = {
+            "world": "Обычный мир (Верхний мир)",
+            "world_nether": "Нижний мир (Незер / Ад)",
+            "world_the_end": "Энд (Край)",
+        }
+        w_title = world_names.get(data["world"], data["world"])
+
+        embed = discord.Embed(
+            title=f"Координаты последней смерти • {target}",
+            description="Сохраните эти данные, чтобы быстрее добраться до места гибели и вернуть ресурсы.",
+            color=Colors.YELLOW,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_thumbnail(url=get_skin_avatar_url(target, None, self.db))
+        embed.add_field(name="Измерение", value=w_title, inline=False)
+        embed.add_field(
+            name="Точные координаты",
+            value=f"**X:** `{data['x']}` | **Y:** `{data['y']}` | **Z:** `{data['z']}`",
+            inline=False,
+        )
+        embed.add_field(name="Причина гибели", value=data["reason"] or "Неизвестно", inline=True)
+        embed.add_field(name="Время гибели", value=f"{data['time']} (МСК)", inline=True)
+        embed.set_footer(text="Vanilla Land • Личные координаты смерти")
+
+        try:
+            await ctx.author.send(embed=embed)
+            if ctx.channel and ctx.channel.type != discord.ChannelType.private:
+                await ctx.channel.send(
+                    f"{ctx.author.mention}, координаты гибели отправлены вам в личные сообщения.",
+                    delete_after=6,
+                )
+        except discord.Forbidden:
+            if ctx.channel:
+                await ctx.channel.send(
+                    f"{ctx.author.mention}, у вас закрыты личные сообщения. Откройте ЛС, чтобы бот мог прислать координаты.",
+                    delete_after=7,
+                )
+
     # --- КОМАНДА /check ИЛИ !check <ник> (ДОСЬЕ ИГРОКА ДЛЯ ПЕРСОНАЛА) ---
     @commands.hybrid_command(
         name="check",

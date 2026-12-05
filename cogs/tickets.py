@@ -429,16 +429,23 @@ async def get_ticket_log_channel(
     """Возвращает канал логов тикетов (по умолчанию Config.TICKET_LOG_CHANNEL_ID = 1578702145996456026)."""
     candidates: list[int] = []
     if db is not None:
-        for key_name in ("ticket_log_channel_id", "log_channel_id"):
-            try:
-                saved = await _async_db_call(db.get_setting, key_name)
-                if saved and str(saved).strip().isdigit() and int(saved) > 0:
-                    candidates.append(int(saved))
-            except Exception:
-                pass
-    for fallback_id in (getattr(Config, "TICKET_LOG_CHANNEL_ID", 0), getattr(Config, "LOG_CHANNEL_ID", 0)):
-        if fallback_id and int(fallback_id) > 0:
-            candidates.append(int(fallback_id))
+        try:
+            saved_tlog = await _async_db_call(db.get_setting, "ticket_log_channel_id")
+            if saved_tlog and str(saved_tlog).strip().isdigit() and int(saved_tlog) > 0:
+                candidates.append(int(saved_tlog))
+        except Exception:
+            pass
+    if getattr(Config, "TICKET_LOG_CHANNEL_ID", 0):
+        candidates.append(int(Config.TICKET_LOG_CHANNEL_ID))
+    if db is not None:
+        try:
+            saved_log = await _async_db_call(db.get_setting, "log_channel_id")
+            if saved_log and str(saved_log).strip().isdigit() and int(saved_log) > 0:
+                candidates.append(int(saved_log))
+        except Exception:
+            pass
+    if getattr(Config, "LOG_CHANNEL_ID", 0):
+        candidates.append(int(Config.LOG_CHANNEL_ID))
 
     seen: set[int] = set()
     for cid in candidates:
