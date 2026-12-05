@@ -128,6 +128,7 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         self._recent_new_joins: deque[float] = deque()
         self._spam_wave: dict[str, deque[tuple[float, int]]] = {}
         self._last_raid_alert_ts: float = 0.0
+        self._seen_delete_audit: dict[int, int] = {}
 
     def _pop_cached_message(self, msg_id: int) -> Optional[dict]:
         removed = self._msg_cache.pop(msg_id, None)
@@ -142,19 +143,29 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         self._pop_cached_message(oldest_id)
 
     async def _resolve_message_deleter(self, guild: discord.Guild, author_id: int, channel_id: int) -> str:
-        """Определяет по Audit Log, удалил сообщение модератор/админ или сам автор."""
+        """Определяет по Audit Log, кто удалил сообщение (с учётом счётчика count, чтобы не путать с прошлыми удалениями)."""
         try:
             me = guild.me
             if me and me.guild_permissions.view_audit_log:
+                await asyncio.sleep(0.35)
                 now_utc = datetime.now(timezone.utc)
-                async for entry in guild.audit_logs(limit=4, action=discord.AuditLogAction.message_delete):
-                    if (now_utc - entry.created_at).total_seconds() > 6.0:
-                        break
+                async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.message_delete):
+                    if (now_utc - entry.created_at).total_seconds() > 5.0:
+                        continue
                     target_id = getattr(entry.target, "id", None)
                     extra_ch_id = getattr(getattr(entry.extra, "channel", None), "id", None)
                     if target_id == author_id and (extra_ch_id is None or extra_ch_id == channel_id):
+                        cnt = int(getattr(entry.extra, "count", 1) or 1)
+                        prev_cnt = self._seen_delete_audit.get(entry.id, 0)
+                        if cnt <= prev_cnt:
+                            continue
+                        if len(self._seen_delete_audit) > 512:
+                            self._seen_delete_audit.clear()
+                        self._seen_delete_audit[entry.id] = cnt
                         if entry.user:
-                            return f"{entry.user.mention} (`{entry.user.id}`)"
+                            if self.bot.user and entry.user.id == self.bot.user.id:
+                                return "Бот"
+                            return f"{entry.user.mention} (`@{entry.user.name}`)"
         except Exception:
             pass
         return "Сам автор"

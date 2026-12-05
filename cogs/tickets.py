@@ -624,7 +624,7 @@ async def close_ticket_process(
         meta = await _async_db_call(db.get_ticket_meta, channel.id)
         is_auto = "авто" in closed_by_name.lower()
         log_ch = await get_ticket_log_channel(bot, db)
-        channel_display = f"`#{channel.name}`" if (close_mode == "delete" or not isinstance(channel, discord.Thread)) else f"{channel.mention} (`#{channel.name}`)"
+        channel_display = f"`#{channel.name}`" if (close_mode == "delete" or not isinstance(channel, discord.Thread)) else channel.mention
         author_member = channel.guild.get_member(user_id) if (user_id and channel.guild) else None
         author_name = (meta.get("user_name") if meta else None) or (author_member.display_name if author_member else "Игрок")
 
@@ -915,7 +915,7 @@ def build_ticket_log_embed(
     close_reason: Optional[str] = None,
     is_auto: bool = False,
 ) -> discord.Embed:
-    """Строит единую mobile-friendly live-карточку тикета для канала логов (Открыт -> Закрыт)."""
+    """Строит аккуратную mobile-friendly live-карточку тикета без пингов и лишнего текста."""
     is_closed = status == "closed"
     num_str = f"#{ticket_num:03d}" if ticket_num else "Обращение"
     if is_closed:
@@ -927,7 +927,7 @@ def build_ticket_log_embed(
 
     embed = discord.Embed(
         title=title,
-        description=f"**Обращение:** {channel_display}\n**Тема:** {topic_label or 'Обращение'}",
+        description=f"**Ветка:** {channel_display}\n**Тема:** {topic_label or 'Обращение'}",
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
@@ -940,34 +940,30 @@ def build_ticket_log_embed(
     author_member = guild.get_member(author_id) if (author_id and guild) else None
     if author_member:
         embed.set_thumbnail(url=author_member.display_avatar.url)
-        author_text = author_member.mention
+        author_text = f"`@{author_member.name}`"
     elif author_name:
-        author_text = f"**{author_name}**"
-    elif author_id:
-        author_text = f"<@{author_id}>"
+        author_text = f"`@{author_name}`"
     else:
         author_text = "*Неизвестен*"
 
-    staff_parts = []
-    if mod_id:
-        m_obj = guild.get_member(mod_id) if guild else None
-        staff_parts.append(m_obj.mention if m_obj else f"<@{mod_id}>")
-    if spec_id:
-        s_obj = guild.get_member(spec_id) if guild else None
-        staff_parts.append(s_obj.mention if s_obj else f"<@{spec_id}>")
+    def _staff_username(uid: Optional[int]) -> Optional[str]:
+        if not uid:
+            return None
+        m = guild.get_member(uid) if guild else None
+        return f"`@{m.name}`" if m else None
+
+    staff_parts = [p for p in (_staff_username(mod_id), _staff_username(spec_id)) if p]
     staff_text = " • ".join(staff_parts) if staff_parts else "Не назначены"
 
     embed.add_field(name="Автор", value=author_text, inline=True)
     embed.add_field(name="Ответственные", value=staff_text, inline=True)
 
     if is_closed:
-        embed.add_field(name="Закрыл", value=f"**{closed_by or 'Персонал'}**", inline=True)
-        embed.add_field(name="Причина закрытия", value=(close_reason or "Не указана")[:1024], inline=True)
+        closed_val = f"**{closed_by}**" if is_auto else f"`@{closed_by or 'Персонал'}`"
+        embed.add_field(name="Закрыл", value=closed_val, inline=True)
+        embed.add_field(name="Причина", value=(close_reason or "Не указана")[:1024], inline=True)
 
-    if form_summary:
-        embed.add_field(name="Анкета", value=form_summary[:1024], inline=False)
-
-    embed.set_footer(text="Vanilla Land • Карточка тикета", icon_url=guild_icon)
+    embed.set_footer(text="Vanilla Land • Логи тикетов", icon_url=guild_icon)
     return embed
 
 
@@ -2305,6 +2301,19 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        # Удаляем системные уведомления Discord о добавлении/исключении участников в ветке тикета
+        if (
+            message.guild
+            and isinstance(message.channel, discord.Thread)
+            and message.type in (discord.MessageType.recipient_add, discord.MessageType.recipient_remove)
+        ):
+            try:
+                if await _async_db_call(self.db.is_ticket_channel, message.channel.id):
+                    await message.delete()
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException, sqlite3.Error):
+                pass
+            return
+
         if message.author.bot or not message.guild or not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
             return
 
