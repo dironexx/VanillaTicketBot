@@ -7,6 +7,15 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 CWD = Path.cwd()
+OFFICIAL_RULES_URL = "https://vanillaland.fun/wiki/rules/general"
+_OLD_RULES_DOCUMENT = "https://docs.google.com/document/d/1N3CiINifkUWb3iqBPbsxUzgm8o5Xzxu8G1N8B5s3JLg"
+
+
+def _resolve_rules_url() -> str:
+    configured = os.getenv("RULES_URL", "").strip()
+    if not configured or configured.startswith(_OLD_RULES_DOCUMENT + "/") or configured == _OLD_RULES_DOCUMENT:
+        return OFFICIAL_RULES_URL
+    return configured
 
 
 def _is_private_or_docker_ip(val: str) -> bool:
@@ -231,10 +240,7 @@ class Config:
     DONATE_URL: str = os.getenv(
         "DONATE_URL", "https://vanillaland.store"
     ).strip()
-    RULES_URL: str = os.getenv(
-        "RULES_URL",
-        "https://docs.google.com/document/d/1N3CiINifkUWb3iqBPbsxUzgm8o5Xzxu8G1N8B5s3JLg/edit?tab=t.0",
-    ).strip()
+    RULES_URL: str = _resolve_rules_url()
 
     DB_PATH: str = os.getenv("DB_PATH", "tickets.db").strip()
     TRANSCRIPTS_DIR: str = os.getenv("TRANSCRIPTS_DIR", "transcripts").strip()

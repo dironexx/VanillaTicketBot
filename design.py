@@ -253,12 +253,12 @@ class LinksView(ui.View):
 
 
 class RulesLinkView(ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+    def __init__(self, *, timeout: float | None = None):
+        super().__init__(timeout=timeout)
         if Config.RULES_URL:
             self.add_item(
                 ui.Button(
-                    label="Правила в Google Docs",
+                    label="Правила на сайте",
                     style=discord.ButtonStyle.link,
                     url=Config.RULES_URL,
                 )

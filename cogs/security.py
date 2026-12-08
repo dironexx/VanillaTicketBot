@@ -19,6 +19,8 @@ from config import Config
 from database import DatabaseManager, get_msk_now_str
 from design import Colors
 from cogs.log_settings import log_enabled
+from cogs.server_rules import RULES_FILE, build_rules_overview
+from design import RulesLinkView
 
 logger = logging.getLogger("VanillaBot.Security")
 
@@ -1309,27 +1311,10 @@ class SecurityCog(commands.Cog, name="Безопасность"):
         if not is_tech_admin_or_owner(ctx):
             return await ctx.send("Команда доступна только технической администрации.", ephemeral=True)
 
-        embed = discord.Embed(
-            title="Правила сервера • Vanilla Land",
-            description=(
-                "Добро пожаловать на ванильный сервер выживания **Vanilla Land**!\n"
-                "Играя на нашем сервере, вы автоматически соглашаетесь соблюдать установленные правила.\n\n"
-                "### 1. Общие положения\n"
-                "• **1.1.** Запрещено использование любого стороннего ПО, чит-клиентов, x-ray текстур и модов, дающих преимущество.\n"
-                "• **1.2.** Запрещен обход блокировок и создание твинков для обхода выданных наказаний.\n"
-                "• **1.3.** Запрещены попытки краша, намеренного забивания тиков (лаг-машины) и дюпа предметов.\n\n"
-                "### 2. Взаимодействие и чат\n"
-                "• **2.1.** Запрещена реклама сторонних серверов, коммерческих услуг и вредоносных ссылок.\n"
-                "• **2.2.** Запрещены угрозы расправой в реальной жизни, доксинг и публикация личных данных.\n"
-                "• **2.3.** Относитесь с уважением к другим игрокам и администрации проекта.\n\n"
-                "### 3. Игровой мир и постройки\n"
-                "• **3.1.** Запрещен намеренный гриферский вандализм чужих построек и спавна.\n"
-                "• **3.2.** Разрешена честная ванильная торговля и создание поселений."
-            ),
-            color=Colors.DARK,
+        await ctx.send(
+            embed=build_rules_overview(ctx.guild), view=RulesLinkView(),
+            file=discord.File(RULES_FILE, filename="VanillaLand-rules.md"),
         )
-        embed.set_footer(text=f"Vanilla Land • VanillaRules Sync • {get_msk_now_str()}")
-        await ctx.send(embed=embed)
 
     # --- ГЛУБОКИЙ HEALTHCHECK & СТАТУС ДЛЯ ТЕХ. АДМИНИСТРАЦИИ ---
     @commands.hybrid_command(

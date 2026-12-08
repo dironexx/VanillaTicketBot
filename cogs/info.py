@@ -12,6 +12,7 @@ from discord.ext import commands, tasks
 from config import Config
 from database import MSK, get_msk_now
 from design import AG, Colors, DonateLinkView, RulesLinkView
+from cogs.server_rules import SERVER_RULES, RulesSearchView, build_rules_overview, find_rules
 
 SCHEDULED_POST_CHANNEL_ID = 1472600303051210937
 
@@ -320,8 +321,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `!chunks` — Диагностика нагрузки чанков и мобов\n"
             "• `!automod [on/off]` — Переключение фильтра ссылок и рекламы\n"
             "• `!online` — Онлайн, TPS и список игроков (состояние моста)\n"
-            "• `!mban` / `!mbanip` / `!munban` / `!munbanip` — Бан и разбан на сервере MC\n"
-            "• `!mmute` / `!mmuteip` / `!munmute` / `!munmuteip` — Мут и размут на сервере MC\n"
+            "• `!mban` / `!mbanip` — Бан; укажите срок перед причиной: `!mbanip Steve 7d п. 3.4`\n"
+            "• `!mmute` / `!mmuteip` — Мут; `!munban[ip]` / `!munmute[ip]` — Снятие наказания\n"
             "• `/nodes` (`!ноды`) — Статус и нагрузка контейнеров Pterodactyl\n"
             "• `!sync_mute_role` — Настроить запреты роли мута по всем каналам\n"
             "• `!пост <время> <текст>` / `!посты` / `!отменить_пост <id>` — Отложенные объявления"
@@ -595,18 +596,6 @@ class HelpSelectView(discord.ui.View):
         self.add_item(HelpSelect(is_staff, guild, author_id))
 
 
-SERVER_RULES: list[dict[str, str]] = [
-    {"id": "1.1", "title": "Запрещённое ПО", "text": "Запрещено использование чит-клиентов, X-Ray, автокликеров и модов, дающих преимущество.", "punishment": "Бан от 14 дней до перманентного"},
-    {"id": "1.2", "title": "Обход наказаний", "text": "Запрещён обход блокировок и создание твинков для обхода выданных наказаний.", "punishment": "Перманентный бан твинка + продление основного бана"},
-    {"id": "1.3", "title": "Краши и дюпы", "text": "Запрещены попытки краша, намеренного забивания тиков (лаг-машины) и дюпа предметов.", "punishment": "Перманентный бан"},
-    {"id": "2.1", "title": "Реклама и скам", "text": "Запрещена реклама сторонних серверов, Discord-инвайтов, фишинговых и вредоносных ссылок.", "punishment": "Мут / Бан"},
-    {"id": "2.2", "title": "Угрозы и доксинг", "text": "Запрещены угрозы расправой в реальной жизни, доксинг и публикация личных данных.", "punishment": "Перманентный бан"},
-    {"id": "2.3", "title": "Уважение в общении", "text": "Относитесь с уважением к игрокам и администрации, избегайте травли и провокаций.", "punishment": "Мут от 30 минут"},
-    {"id": "3.1", "title": "Гриферство и вандализм", "text": "Запрещён намеренный гриферский вандализм чужих построек и спавна.", "punishment": "Бан от 7 дней + откат постройки"},
-    {"id": "3.2", "title": "Торговля и поселения", "text": "Разрешена честная ванильная торговля и создание поселений по договорённости с игроками.", "punishment": "Разрешено"},
-]
-
-
 class InfoCog(commands.Cog, name="Информация"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -814,19 +803,7 @@ class InfoCog(commands.Cog, name="Информация"):
         description="Официальный регламент и правила проекта"
     )
     async def rules_cmd(self, ctx: commands.Context):
-        guild_icon = ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None
-        embed = AG.embed(
-            title="Правила проекта • Vanilla Land",
-            description=(
-                "Ознакомьтесь с действующим регламентом и правилами сервера:\n\n"
-                f"**[Открыть правила в Google Docs]({Config.RULES_URL})**\n\n"
-                "*Незнание правил не освобождает от ответственности.*"
-            ),
-            footer="Vanilla Land • Правила",
-            footer_icon=guild_icon,
-            thumbnail=guild_icon,
-        )
-        await ctx.send(embed=embed, view=RulesLinkView())
+        await ctx.send(embed=build_rules_overview(ctx.guild), view=RulesLinkView())
 
     # --- RULE (ПОИСК ПО ПРАВИЛАМ) ---
     @commands.hybrid_command(
@@ -834,35 +811,18 @@ class InfoCog(commands.Cog, name="Информация"):
         aliases=["правило", "пункт"],
         description="Поиск по правилам сервера (например: /rule 2.1 или /rule гриф)",
     )
-    @app_commands.describe(query="Номер пункта (1.1, 2.1, 3.1) или ключевое слово")
-    async def rule_cmd(self, ctx: commands.Context, *, query: str):
-        q = (query or "").strip().lower()
-        if not q:
-            return await ctx.send("Укажите номер пункта или слово для поиска, например `/rule 2.1`.", ephemeral=True)
-
-        found = []
-        for r in SERVER_RULES:
-            if q == r["id"].lower() or q in r["title"].lower() or q in r["text"].lower():
-                found.append(r)
-
+    @app_commands.describe(query="Номер пункта (например, 2.5.1) или ключевое слово")
+    async def rule_cmd(self, ctx: commands.Context, *, query: str = ""):
+        if not query.strip():
+            return await ctx.send(embed=build_rules_overview(ctx.guild), view=RulesLinkView())
+        found = find_rules(query, SERVER_RULES)
         if not found:
             return await ctx.send(
-                f"По запросу `{query}` пункты правил не найдены. Полный регламент: {Config.RULES_URL}",
-                ephemeral=True,
+                f"По запросу `{query[:100].replace('`', '')}` пункты не найдены. Полный регламент: {Config.RULES_URL}",
+                ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
             )
-
-        embed = AG.embed(
-            title=f"Правила проекта • Поиск «{query}»",
-            color=Colors.DARK,
-            footer="Vanilla Land • Регламент",
-        )
-        for r in found[:5]:
-            embed.add_field(
-                name=f"Пункт {r['id']} — {r['title']}",
-                value=f"{r['text']}\nНаказание: `{r['punishment']}`",
-                inline=False,
-            )
-        await ctx.send(embed=embed, view=RulesLinkView())
+        view = RulesSearchView(ctx.author.id, found)
+        await ctx.send(embed=view.build_embed(), view=view)
 
     # --- DONATE ---
     @commands.hybrid_command(

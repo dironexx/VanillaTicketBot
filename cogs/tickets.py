@@ -18,7 +18,7 @@ from discord.ext import commands, tasks
 from config import Config
 from cogs.ticket_diagnostics import alert_ticket_issue
 from cogs.ticket_lifecycle import (
-    TicketChannel, async_db_call as _async_db_call, choose_topic_assignee, finalize_ticket_close,
+    TicketChannel, async_db_call as _async_db_call, choose_staff_rotation, finalize_ticket_close, record_staff_rotation,
     is_sqlite_busy as _is_sqlite_busy, resolve_ticket_channel as _resolve_ticket_channel,
 )
 from database import DatabaseManager, MSK, get_msk_now
@@ -764,6 +764,7 @@ class InsideTicketView(ui.View):
 
 _CREATING_TICKETS: set[int] = set()
 _TICKET_CREATE_LOCK = asyncio.Lock()
+_STAFF_ASSIGN_LOCK = asyncio.Lock()
 
 
 TICKET_TOPICS: dict[str, dict[str, Any]] = {
@@ -1092,6 +1093,22 @@ async def transfer_ticket_staff(
     return True, f"Тикет передан: {assigned_mentions or 'новому персоналу'}."
 
 
+def _staff_pools(guild, spec_role, blocked, assigned_role_id=0):
+    if assigned_role_id:
+        moderator_roles = [guild.get_role(assigned_role_id)]
+    else:
+        moderator_roles = [
+            role for role_id in Config.MOD_ROLE_IDS if (role := guild.get_role(role_id))
+            and not any(word in role.name.lower() for word in ("смм", "smm"))
+        ]
+    moderators = {
+        member.id: member for role in moderator_roles if role for member in role.members
+        if not member.bot and member.id not in blocked
+    }
+    helpers = [member for member in spec_role.members if not member.bot and member.id not in blocked] if spec_role else []
+    return list(moderators.values()), helpers
+
+
 def pick_random_staff_for_ticket(
     guild: discord.Guild,
     spec_role: Optional[discord.Role],
@@ -1114,31 +1131,41 @@ def pick_random_staff_for_ticket(
         least_busy = [m for m in active_pool if counts.get(m.id, 0) == min_load]
         return random.choice(least_busy)
 
-    mod_candidates: list[discord.Member] = []
-    seen_ids: set[int] = set()
-    for role_id in Config.MOD_ROLE_IDS:
-        role = guild.get_role(role_id)
-        if not role or any(w in role.name.lower() for w in ("смм", "smm")):
-            continue
-        for member in role.members:
-            if member.bot or member.id in blocked or member.id in seen_ids:
-                continue
-            seen_ids.add(member.id)
-            mod_candidates.append(member)
-
+    mod_candidates, spec_candidates = _staff_pools(guild, spec_role, blocked)
     picked_mod = _pick_balanced(mod_candidates)
-
-    spec_candidates: list[discord.Member] = []
-    if spec_role:
-        for member in spec_role.members:
-            if member.bot or member.id in blocked:
-                continue
-            if picked_mod and member.id == picked_mod.id:
-                continue
-            spec_candidates.append(member)
-
+    if picked_mod:
+        spec_candidates = [member for member in spec_candidates if member.id != picked_mod.id]
     picked_spec = _pick_balanced(spec_candidates)
     return picked_mod, picked_spec
+
+
+async def _assign_initial_staff(guild, db, thread, parent, spec_role, author_id, assigned_role_id):
+    async with _STAFF_ASSIGN_LOCK:
+        moderators, helpers = _staff_pools(guild, spec_role, {author_id}, assigned_role_id)
+        if not moderators and not helpers:
+            return None, None
+        key = f"ticket_staff_rotation:{guild.id}"
+        raw = await _async_db_call(db.get_setting, key)
+        history = json.loads(raw) if raw else {}
+        counts = await _async_db_call(db.get_staff_open_ticket_counts)
+        mod, helper = choose_staff_rotation(moderators, helpers, counts, history)
+        added = set()
+        for member in (mod, helper):
+            if member is None:
+                continue
+            try:
+                await thread.add_user(member)
+            except discord.HTTPException as err:
+                logger.warning("Не удалось добавить %s в ветку %s: %s", member.id, thread.id, err)
+                await alert_ticket_issue(guild, db, f"thread-add:{parent.id}", f"{parent.mention}: Discord не добавил участника тикета (HTTP {err.status}). Проверьте доступ к родителю и управление ветками у бота.")
+            else:
+                added.add(member.id)
+        mod = mod if mod and mod.id in added else None
+        helper = helper if helper and helper.id in added else None
+        if mod or helper:
+            record_staff_rotation(history, mod, helper)
+            await _async_db_call(db.set_setting, key, json.dumps(history))
+        return mod, helper
 
 
 async def _ensure_parent_allows_thread_messages(
@@ -1258,14 +1285,6 @@ async def create_ticket_channel(
         topic_meta = _topic_menu(raw_topics).get(topic_key, TICKET_TOPICS["help"])
         assigned_role_id = topic_meta.get("role_id", 0)
         spec_role = await get_or_create_spec_role(guild, db)
-        open_counts = await _async_db_call(db.get_staff_open_ticket_counts)
-        picked_mod, picked_spec = pick_random_staff_for_ticket(
-            guild, spec_role, user.id, open_counts=open_counts
-        )
-        if assigned_role_id:
-            picked_mod = choose_topic_assignee(guild.get_role(assigned_role_id), user.id, open_counts)
-            if picked_mod == picked_spec:
-                picked_spec = None
 
         parent_channel: Optional[discord.TextChannel] = None
         if getattr(Config, "PANEL_CHANNEL_ID", 0):
@@ -1334,21 +1353,9 @@ async def create_ticket_channel(
                     reason="Персональное разрешение писать в своей ветке тикета",
                 )
 
-            added_staff_ids = set()
-            for member_to_add in (picked_mod, picked_spec):
-                if member_to_add is None:
-                    continue
-                try:
-                    await ticket_thread.add_user(member_to_add)
-                except discord.HTTPException as add_err:
-                    logger.warning("Не удалось добавить %s в ветку %s: %s", member_to_add.id, ticket_thread.id, add_err)
-                    await alert_ticket_issue(guild, db, f"thread-add:{parent_channel.id}", f"{parent_channel.mention}: Discord не добавил участника тикета (HTTP {add_err.status}). Проверьте доступ игрока к родителю и управление ветками у бота.")
-                else:
-                    added_staff_ids.add(member_to_add.id)
-            if picked_mod and picked_mod.id not in added_staff_ids:
-                picked_mod = None
-            if picked_spec and picked_spec.id not in added_staff_ids:
-                picked_spec = None
+            picked_mod, picked_spec = await _assign_initial_staff(
+                guild, db, ticket_thread, parent_channel, spec_role, user.id, assigned_role_id
+            )
 
             await _async_db_call(
                 db.update_ticket_meta,

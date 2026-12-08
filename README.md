@@ -1,6 +1,6 @@
-# Vanilla Land • Discord Bot & Bridge v1.6
+# Vanilla Land • Discord Bot & Bridge v1.6.1
 
-Discord-бот службы поддержки, модерации и моста с Minecraft-сервером **Vanilla Land** (версия 1.6).
+Discord-бот службы поддержки, модерации и моста с Minecraft-сервером **Vanilla Land** (версия 1.6.1).
 Работает как отдельный процесс: Discord (discord.py) + WebSocket-мост с плагином `VanillaBridge` (поддержка Leaf 26.3, Folia и Paper).
 
 > 💡 **Для AI-агентов и разработчиков:** Полный архитектурный контекст и инструкции собраны в [AI_HANDOVER.md](AI_HANDOVER.md).
@@ -106,7 +106,7 @@ pip install -r requirements.txt
 ## Деплой (VPS/VDS)
 
 1. Загрузите на сервер: `main.py`, `bot.py`, `config.py`, `config_sync.py`, `database.py`, `design.py`,
-   `cogs/`, `assets/`, `requirements.txt`, `.env` (создать на сервере, не заливать из репозитория).
+   `cogs/`, `assets/`, `docs/SERVER_RULES.md`, `cleanup.py`, `requirements.txt`, `.env` (создать на сервере, не заливать из репозитория).
 2. Установите зависимости и запустите:
    ```bash
    cd /opt/vanilla-bot
@@ -144,7 +144,7 @@ pip install -r requirements.txt
 
 ---
 
-## Мост с Minecraft (плагин VanillaBridge v1.6)
+## Мост с Minecraft (плагин VanillaBridge v1.6.1)
 
 - Плагин поддерживает **Leaf 26.3**, **Folia** и **Paper** через кросс-платформенный модуль `UniversalScheduler`.
 - Подключается к боту по `ws://`/`wss://` и передаёт секрет в query/заголовке.
@@ -273,6 +273,12 @@ python -X utf8 -m pyflakes main.py bot.py config.py database.py design.py cogs/*
 
 Слэш-команды синхронизируются при старте; старые гильдейские копии очищаются автоматически.
 
+### Наказания, правила и назначение персонала
+
+- Для временного наказания LiteBans укажите срок перед причиной: `!mbanip Steve 7d п. 3.4`, `!mmute Steve 12h флуд`. Поддерживаются, например, `30m`, `2w`, `7д`, `1.5h`. Чтобы явно выдать бессрочное наказание, используйте `навсегда`. В карточке срок и причина показаны отдельно.
+- `!rules` открывает [официальные правила](https://vanillaland.fun/wiki/rules/general). `!rule 2.5.1` ищет точный подпункт, `!rule реклама` перелистывает совпадения; `!rules_sync` публикует оглавление и прикладывает актуальный [свод правил](docs/SERVER_RULES.md).
+- Для новых тикетов бот ведёт отдельную очередь назначений для модераторов и стражей (Спеков). При сопоставимых условиях он выбирает тех, кому доставалось меньше обращений, и предпочитает пары, которые давно не назначались. Роль ответственных, заданная для отдельной темы, учитывается.
+
 ### Приветствия, топ и настройка журналов
 
 - В прихожую бот отправляет текстовую карточку при входе участника. Если включена встроенная проверка участников Discord, карточка появляется после её завершения. Стандартные сообщения Discord о входе управляются отдельно в настройках сервера.
@@ -288,6 +294,6 @@ python -X utf8 -m pyflakes main.py bot.py config.py database.py design.py cogs/*
 - Плагин: `scratch/VanillaBridgeProject` (`pom.xml`, Paper API 1.21, Java 21), сборка:
   ```bash
   cd scratch/VanillaBridgeProject && mvn -q -DskipTests package
-  # готовый jar: scratch/VanillaBridgeProject/target/VanillaBridge-1.6.jar
+  # готовый jar: scratch/VanillaBridgeProject/target/VanillaBridge-1.6.1.jar
   ```
 - `scratch/` — старые патчи и бэкапы, в деплой не входят.

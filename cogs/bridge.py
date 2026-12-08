@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import time
@@ -18,6 +19,7 @@ from discord.ext import commands, tasks
 
 from config import Config
 from cogs.log_settings import log_enabled
+from cogs.mc_punishments import ConsolePunishment, build_console_punishment
 from database import DatabaseManager, MSK, get_msk_now_str
 from design import AG, Colors
 
@@ -3158,48 +3160,15 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not is_mod_or_admin(ctx):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
 
-        clean_target = (target or "").strip()
-        if not clean_target or clean_target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
-            return await ctx.send("Укажите корректный никнейм игрока или IP-адрес.", ephemeral=True)
-
-        clean_args = re.sub(r"[\r\n;\x00-\x1f]+", " ", (args or "")).strip()[:200]
-        full_cmd = f"{mc_cmd} {clean_target}" + (f" {clean_args}" if clean_args else "")
+        try:
+            punishment = build_console_punishment(mc_cmd, target, args or "")
+        except ValueError as err:
+            return await ctx.send(str(err), ephemeral=True)
 
         if ctx.interaction:
             await ctx.defer(ephemeral=False)
 
-        ok, err_msg = await self._send_pterodactyl_command(full_cmd)
-        if not ok:
-            return await ctx.send(err_msg, ephemeral=True)
-
-        is_unpunish = mc_cmd in ("unban", "unbanip", "unmute", "unmuteip")
-        is_mute = mc_cmd in ("mute", "muteip")
-        embed_color = Colors.GREEN if is_unpunish else (Colors.YELLOW if is_mute else Colors.RED)
-        is_ip = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", clean_target)) or ":" in clean_target
-
-        fields = [
-            ("IP-адрес" if is_ip else "Игрок", f"`{clean_target}`", True),
-            ("Снял" if is_unpunish else "Выдал", ctx.author.mention, True),
-        ]
-        if clean_args:
-            fields.append(("Комментарий" if is_unpunish else "Срок и причина", clean_args, False))
-
-        guild_icon = ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None
-        thumb_url = None if is_ip else get_skin_avatar_url(clean_target, None, self.db)
-
-        embed = AG.embed(
-            title=action_title,
-            description=f"Команда отправлена на прокси: `{full_cmd}`",
-            color=embed_color,
-            thumbnail=thumb_url,
-            footer="Vanilla Land • Прокси-модерация",
-            footer_icon=guild_icon,
-        )
-        for f_name, f_val, f_inline in fields:
-            embed.add_field(name=f_name, value=f_val, inline=f_inline)
-        await ctx.send(embed=embed)
-        from design import send_punishment_log
-        await send_punishment_log(self.bot, embed)
+        await self._submit_mc_punishment(punishment, mc_cmd, action_title, ctx.author, ctx.guild, ctx.send)
 
     async def _execute_mc_punishment_from_modal(
         self,
@@ -3210,42 +3179,38 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         duration: str = "",
         reason: str = "",
     ):
-        clean_target = (target or "").strip()
-        if not clean_target or clean_target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.\-:]{1,64}", clean_target):
-            return await interaction.followup.send("Укажите корректный никнейм игрока или IP-адрес.", ephemeral=True)
+        try:
+            punishment = build_console_punishment(mc_cmd, target, reason, explicit_duration=duration)
+        except ValueError as err:
+            return await interaction.followup.send(str(err), ephemeral=True)
+        await self._submit_mc_punishment(punishment, mc_cmd, action_title, interaction.user, interaction.guild, interaction.followup.send)
 
-        parts = []
-        clean_dur = re.sub(r"[\r\n;\x00-\x1f]+", " ", (duration or "")).strip()
-        if clean_dur and clean_dur.lower() not in ("навсегда", "perm", "permanent", "—"):
-            parts.append(clean_dur)
-        clean_reason = re.sub(r"[\r\n;\x00-\x1f]+", " ", (reason or "")).strip()[:160]
-        if clean_reason:
-            parts.append(clean_reason)
-        clean_args = " ".join(parts).strip()[:200]
-        full_cmd = f"{mc_cmd} {clean_target}" + (f" {clean_args}" if clean_args else "")
-
-        ok, err_msg = await self._send_pterodactyl_command(full_cmd)
+    async def _submit_mc_punishment(self, punishment: ConsolePunishment, mc_cmd: str, action_title: str, actor, guild, send):
+        ok, err_msg = await self._send_pterodactyl_command(punishment.command)
         if not ok:
-            return await interaction.followup.send(err_msg, ephemeral=True)
+            return await send(err_msg, ephemeral=True)
 
-        is_unpunish = mc_cmd in ("unban", "unbanip", "unmute", "unmuteip")
+        clean_target = punishment.target
+        is_unpunish = punishment.is_removal
         is_mute = mc_cmd in ("mute", "muteip")
         embed_color = Colors.GREEN if is_unpunish else (Colors.YELLOW if is_mute else Colors.RED)
         is_ip = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", clean_target)) or ":" in clean_target
 
         fields = [
             ("IP-адрес" if is_ip else "Игрок", f"`{clean_target}`", True),
-            ("Снял" if is_unpunish else "Выдал", interaction.user.mention, True),
+            ("Снял" if is_unpunish else "Выдал", actor.mention, True),
         ]
-        if clean_args:
-            fields.append(("Комментарий" if is_unpunish else "Срок и причина", clean_args, False))
+        if not is_unpunish:
+            fields.append(("Срок", punishment.duration or "Бессрочно", True))
+        if punishment.reason:
+            fields.append(("Комментарий" if is_unpunish else "Причина", punishment.reason, False))
 
-        guild_icon = interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None
+        guild_icon = guild.icon.url if guild and guild.icon else None
         thumb_url = None if is_ip else get_skin_avatar_url(clean_target, None, self.db)
 
         embed = AG.embed(
             title=action_title,
-            description=f"Команда отправлена на прокси: `{full_cmd}`",
+            description="Команда отправлена на прокси Minecraft.",
             color=embed_color,
             thumbnail=thumb_url,
             footer="Vanilla Land • Прокси-модерация",
@@ -3253,7 +3218,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         )
         for f_name, f_val, f_inline in fields:
             embed.add_field(name=f_name, value=f_val, inline=f_inline)
-        await interaction.followup.send(embed=embed)
+        await send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         from design import send_punishment_log
         await send_punishment_log(self.bot, embed)
 
@@ -3329,10 +3294,11 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not target:
             if ctx.interaction and not ctx.interaction.response.is_done():
                 return await ctx.interaction.response.send_modal(self._build_proxy_punish_modal(mc_cmd, action_title))
-            return await ctx.send(
-                f"Укажите ник/IP (`!{ctx.command.name} <ник> [причина]`) или используйте `/{ctx.command.name}` для формы.",
-                ephemeral=True,
-            )
+            args = "[комментарий]" if mc_cmd.startswith("un") else "[срок, например 7d] [причина]"
+            usage = f"Укажите ник или IP: `!{ctx.command.name} <ник/IP> {args}`."
+            if isinstance(ctx.command, commands.HybridCommand):
+                usage += f" Для формы используйте `/{ctx.command.name}` без параметров."
+            return await ctx.send(usage, ephemeral=True)
         await self._run_mc_punishment(ctx, mc_cmd, action_title, target, reason)
 
     @commands.hybrid_command(name="mban", description="Забанить игрока на сервере Minecraft (форма если без аргументов)")

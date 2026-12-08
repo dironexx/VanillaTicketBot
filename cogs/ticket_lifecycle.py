@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import random
 import sqlite3
 from typing import Any, Callable, Optional, TypeVar
 
@@ -50,11 +49,41 @@ async def resolve_ticket_channel(
     return channel if isinstance(channel, (discord.TextChannel, discord.Thread)) else None
 
 
-def choose_topic_assignee(role: discord.Role | None, author_id: int, open_counts: dict[int, int]) -> discord.Member | None:
-    candidates = [member for member in role.members if not member.bot and member.id != author_id] if role else []
-    load = min((open_counts.get(member.id, 0) for member in candidates), default=0)
-    least_loaded = [member for member in candidates if open_counts.get(member.id, 0) == load]
-    return random.choice(least_loaded) if least_loaded else None
+def choose_staff_rotation(
+    moderators: list[discord.Member], helpers: list[discord.Member], open_counts: dict[int, int], history: dict,
+) -> tuple[discord.Member | None, discord.Member | None]:
+    """Балансирует первичные назначения по ролям и чередует сопоставимые пары."""
+    mod_counts = history.get('mod', {})
+    helper_counts = history.get('helper', {})
+    last_pairs = {tuple(pair): index for index, pair in enumerate(history.get('recent', []))}
+
+    def rank(pair: tuple[discord.Member | None, discord.Member | None]) -> tuple:
+        mod, helper = pair
+        ids = (mod.id if mod else 0, helper.id if helper else 0)
+        assignments = (mod_counts.get(str(ids[0]), 0), helper_counts.get(str(ids[1]), 0))
+        offline = sum(member.status == discord.Status.offline for member in pair if member is not None)
+        active = sum(open_counts.get(member_id, 0) for member_id in ids)
+        return (offline, sum(assignments), last_pairs.get(ids, -1), active, assignments, ids)
+
+    pairs = ((mod, helper) for mod in moderators for helper in helpers if mod.id != helper.id)
+    best = min(pairs, key=rank, default=None)
+    if best is not None:
+        return best
+    if moderators:
+        return min(((mod, None) for mod in moderators), key=rank)
+    if helpers:
+        return min(((None, helper) for helper in helpers), key=rank)
+    return None, None
+
+
+def record_staff_rotation(history: dict, mod: discord.Member | None, helper: discord.Member | None) -> None:
+    for role, member in (('mod', mod), ('helper', helper)):
+        if member is not None:
+            counts = history.setdefault(role, {})
+            key = str(member.id)
+            counts[key] = counts.get(key, 0) + 1
+    pair = [mod.id if mod else 0, helper.id if helper else 0]
+    history['recent'] = (history.get('recent', []) + [pair])[-25:]
 
 
 async def finalize_ticket_close(

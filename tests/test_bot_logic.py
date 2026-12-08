@@ -665,6 +665,7 @@ class BridgeLogicTests(unittest.TestCase):
             bridge._send_pterodactyl_command = AsyncMock(return_value=(True, ""))
             bridge.db.get_linked_uuid = MagicMock(return_value=None)
             await bridge._run_mc_punishment(ctx2_ok, "ban", "Minecraft • Бан игрока", "Steve", "1d читы")
+            bridge._send_pterodactyl_command.assert_awaited_once_with("tempban Steve 1d -- читы")
             ctx2_ok.send.assert_called_once()
             sent_emb = ctx2_ok.send.call_args.kwargs["embed"]
             self.assertEqual(sent_emb.title, "Minecraft • Бан игрока")
@@ -925,7 +926,7 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
                 with (
                     patch.object(tickets, "_check_user_can_create_ticket", return_value=None),
                     patch.object(tickets, "get_or_create_spec_role", return_value=None),
-                    patch.object(tickets, "pick_random_staff_for_ticket", return_value=(None, None)),
+                    patch.object(tickets, "_staff_pools", return_value=([], [])),
                     patch.object(tickets, "alert_ticket_issue") as alert_issue,
                 ):
                     if stage == "success":
@@ -1006,6 +1007,80 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mc_punishment_commands_pass_the_duration_separately(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import bridge
+
+        cog = bridge.BridgeCog.__new__(bridge.BridgeCog)
+        cog.bot = Mock()
+        cog.db = Mock()
+        cog._send_pterodactyl_command = AsyncMock(return_value=(True, ''))
+        member = Mock(spec=discord.Member, id=12, mention='<@12>')
+        member.guild_permissions.administrator = True
+        ctx = SimpleNamespace(author=member, guild=None, interaction=None, send=AsyncMock())
+        with patch('design.send_punishment_log', new_callable=AsyncMock):
+            for command, expected in (
+                (bridge.BridgeCog.mban_cmd, 'tempban'), (bridge.BridgeCog.mbanip_cmd, 'tempipban'),
+                (bridge.BridgeCog.mmute_cmd, 'tempmute'), (bridge.BridgeCog.mmuteip_cmd, 'tempipmute'),
+            ):
+                await command.callback(cog, ctx, 'Steve', reason='7d п. 3.4')
+                self.assertEqual(cog._send_pterodactyl_command.await_args.args, (f'{expected} Steve 7d -- п. 3.4',))
+                fields = {field.name: field.value for field in ctx.send.await_args.kwargs['embed'].fields}
+                self.assertEqual((fields['Срок'], fields['Причина']), ('7d', 'п. 3.4'))
+            count = cog._send_pterodactyl_command.await_count
+            await bridge.BridgeCog.mbanip_cmd.callback(cog, ctx, 'Steve', reason='0d причина')
+            self.assertEqual(cog._send_pterodactyl_command.await_count, count)
+            self.assertIn('Некорректный срок', ctx.send.await_args.args[0])
+
+            interaction = SimpleNamespace(user=member, guild=None, followup=SimpleNamespace(send=AsyncMock()))
+            await cog._execute_mc_punishment_from_modal(interaction, 'muteip', 'Мут', 'Steve', '1,5ч', 'флуд')
+            self.assertEqual(cog._send_pterodactyl_command.await_args.args, ('tempipmute Steve 1.5h -- флуд',))
+            await bridge.BridgeCog.mbanip_cmd.callback(cog, ctx, 'Steve', reason='навсегда п. 3.4')
+            self.assertEqual(cog._send_pterodactyl_command.await_args.args, ('ipban Steve duration:permanent -- п. 3.4',))
+            await bridge.BridgeCog.munban_cmd.callback(cog, ctx, 'Steve', reason='7d прошло')
+            self.assertEqual(cog._send_pterodactyl_command.await_args.args, ('unban Steve -- 7d прошло',))
+
+    async def test_rule_search_uses_current_numbering_and_shared_penalties(self):
+        from cogs.server_rules import SERVER_RULES, RulesSearchView, find_rules
+
+        self.assertEqual(len({r['id'] for r in SERVER_RULES if r['id']}), sum(bool(r['id']) for r in SERVER_RULES))
+        found = find_rules('п. 2.5.1.', SERVER_RULES)
+        self.assertEqual([entry['id'] for entry in found], ['2.5.1'])
+        embed = RulesSearchView(10, found).build_embed()
+        self.assertIn('мут от 1 до 24 часов', embed.description)
+        self.assertIn('дюпа TNT', find_rules('3.4', SERVER_RULES)[0]['text'])
+        self.assertIn('Основателями', find_rules('7.6', SERVER_RULES)[0]['text'])
+        self.assertEqual([r['id'] for r in find_rules('2.6', SERVER_RULES)], ['2.6', '2.6.1', '2.6.2', '2.6.3'])
+        self.assertTrue(find_rules('апелляция', SERVER_RULES))
+
+    async def test_initial_staff_rotation_is_balanced_and_stored(self):
+        import json
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        def staff(*ids):
+            return [SimpleNamespace(id=member_id, status=discord.Status.online) for member_id in ids]
+
+        mods, helpers = staff(11, 12, 13), staff(21, 22, 23)
+        settings = {}
+        db = Mock(get_setting=Mock(side_effect=settings.get), set_setting=Mock(side_effect=settings.__setitem__),
+                  get_staff_open_ticket_counts=Mock(return_value={}))
+        guild = SimpleNamespace(id=7)
+        thread = SimpleNamespace(add_user=AsyncMock())
+        with patch.object(tickets, '_staff_pools', return_value=(mods, helpers)):
+            pairs = await asyncio.gather(*[
+                tickets._assign_initial_staff(guild, db, thread, None, None, 5, 0) for _ in range(9)
+            ])
+        actual = [(mod.id, helper.id) for mod, helper in pairs]
+        self.assertTrue(all(left != right for left, right in zip(actual, actual[1:])))
+        self.assertGreaterEqual(len(set(actual)), 6)
+        state = json.loads(settings['ticket_staff_rotation:7'])
+        self.assertEqual(list(state['mod'].values()), [3, 3, 3])
+        self.assertEqual(list(state['helper'].values()), [3, 3, 3])
+        self.assertEqual(thread.add_user.await_count, 18)
+
     async def test_welcome_is_a_text_embed_after_screening_and_can_be_disabled(self):
         import discord
         from unittest.mock import AsyncMock, Mock
