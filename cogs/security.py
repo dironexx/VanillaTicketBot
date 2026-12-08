@@ -18,6 +18,7 @@ from discord.ext import commands
 from config import Config
 from database import DatabaseManager, get_msk_now_str
 from design import Colors
+from cogs.log_settings import log_enabled
 
 logger = logging.getLogger("VanillaBot.Security")
 
@@ -383,10 +384,11 @@ def make_gauge_bar(val: float, max_val: float, length: int = 8) -> str:
 
 class HealthcheckAdminView(ui.View):
     """Интерактивная панель мониторинга и глубокой диагностики систем бота и сервера (Tech Admin HUD)"""
-    def __init__(self, security_cog: "SecurityCog", author_id: int):
+    def __init__(self, security_cog: "SecurityCog", author_id: int, guild: Optional[discord.Guild] = None):
         super().__init__(timeout=180)
         self.security_cog = security_cog
         self.author_id = author_id
+        self.guild = guild
         self.message: Optional[discord.Message] = None
 
     async def on_timeout(self):
@@ -428,7 +430,7 @@ class HealthcheckAdminView(ui.View):
     async def build_embed(self) -> discord.Embed:
         bot = self.security_cog.bot
         db = self.security_cog.db
-        guild = bot.get_guild(Config.GUILD_ID) or (bot.guilds[0] if bot.guilds else None)
+        guild = self.guild or bot.get_guild(Config.GUILD_ID) or (bot.guilds[0] if bot.guilds else None)
         now_ts = int(time.time())
 
         # 1. Discord Latency
@@ -593,6 +595,9 @@ class HealthcheckAdminView(ui.View):
             inline=False,
         )
 
+        from cogs.ticket_diagnostics import ticket_diagnostics_text
+
+        embed.add_field(name="Тикеты и верификация", value=await asyncio.to_thread(ticket_diagnostics_text, guild, db), inline=False)
         embed.set_footer(text=f"Vanilla Land • Порт моста: {Config.BRIDGE_PORT}")
         return embed
 
@@ -764,42 +769,46 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             await self.handle_admin_perm_alert(data)
 
     async def handle_admin_perm_alert(self, data: dict):
-        """Отправляет уведомление в админ-канал при использовании /op, /deop, /lp на сервере."""
+        """Публикует аудит ввода команды; пакет не подтверждает её выполнение."""
         operator = str(data.get("operator") or "Неизвестный").strip()
         command = str(data.get("command") or "").strip()
         if not command:
             return
 
-        logger.info("Админ-команда на сервере (%s): %s", operator, command)
-
-        target_ch = await self._resolve_channel(1577249426836033577)
-
-        for fallback_id in (
-            getattr(Config, "ADMIN_LOG_CHANNEL_ID", 0),
-            LUCKPERMS_ALERT_CHANNEL_ID,
-            getattr(Config, "LOG_CHANNEL_ID", 0),
-        ):
-            if target_ch:
-                break
-            if fallback_id:
-                target_ch = await self._resolve_channel(int(fallback_id))
-
-        if not target_ch:
+        words = command.lstrip("/").split(maxsplit=1)
+        root = words[0].casefold().rsplit(":", 1)[-1] if words else ""
+        if root in ("lp", "luckperms"):
+            category, title, color = "luckperms", "Команда LuckPerms", Colors.DARK
+        elif root in ("op", "deop"):
+            category, title, color = "permissions", "Управление правами OP", Colors.DARK
+        elif data.get("category") == "dangerous":
+            category, title, color = "dangerous", "Опасная команда Minecraft", Colors.GREEN
+        else:
             return
 
-        safe_cmd = command.replace("```", "'''")[:1000]
+        target_ch = await self._resolve_channel(Config.MC_DANGEROUS_LOG_CHANNEL_ID)
+        if target_ch is None and category != "dangerous":
+            for channel_id in (Config.ADMIN_LOG_CHANNEL_ID, LUCKPERMS_ALERT_CHANNEL_ID):
+                target_ch = await self._resolve_channel(channel_id)
+                if target_ch is not None:
+                    break
+        if not isinstance(target_ch, discord.TextChannel) or not log_enabled(self.db, target_ch.guild.id, category):
+            return
+
+        safe_cmd = command.replace("`", "'")[:1000]
+        safe_operator = operator.replace("`", "'")[:80]
         embed = discord.Embed(
-            title="Использование админ-команды на сервере",
+            title=title,
             description=(
-                f"• **Инициатор:** `{operator}`\n"
+                f"• **Инициатор:** `{safe_operator}`\n"
                 f"• **Команда:** ```{safe_cmd}```"
             ),
-            color=Colors.YELLOW,
+            color=color,
             timestamp=datetime.now(timezone.utc),
         )
-        embed.set_footer(text="Vanilla Land • Мониторинг прав")
+        embed.set_footer(text="Vanilla Land • Аудит команд Minecraft")
         try:
-            await target_ch.send(embed=embed)
+            await target_ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except Exception as e:
             logger.debug("Не удалось отправить admin_perm_alert: %s", e)
 
@@ -1343,7 +1352,7 @@ class SecurityCog(commands.Cog, name="Безопасность"):
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
 
-        view = HealthcheckAdminView(self, ctx.author.id)
+        view = HealthcheckAdminView(self, ctx.author.id, ctx.guild)
         embed = await view.build_embed()
         msg = await ctx.send(embed=embed, view=view)
         if hasattr(msg, "edit"):

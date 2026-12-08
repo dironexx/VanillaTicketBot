@@ -17,6 +17,7 @@ from discord import app_commands, ui
 from discord.ext import commands, tasks
 
 from config import Config
+from cogs.log_settings import log_enabled
 from database import DatabaseManager, MSK, get_msk_now_str
 from design import AG, Colors
 
@@ -206,6 +207,9 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         # Мониторинг, алерты и техработы
         self.was_connected: bool = False
         self.last_tps_alert_time: float = 0.0
+        self._degraded_samples = 0
+        self._last_performance_sample = 0.0
+        self._degraded_since = None
         self.last_offline_alert_time: float = 0.0
         self.maintenance_enabled: bool = False
         self.maintenance_reason: str = "Технические работы"
@@ -699,6 +703,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 self._disconnect_history = self._disconnect_history[-10:]
             self._recompute_stats()
             if not self.active_sockets:
+                self._degraded_samples = 0
+                self._degraded_since = None
                 logger.info("Minecraft сервер отключился от моста (%s).", disc_reason)
                 self.create_tracked_task(self.update_bot_presence())
 
@@ -785,6 +791,9 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         # 0. Application-level Keep-Alive Ping/Pong & Handshake
         if p_type == "handshake":
+            if ws is not None and data.get("protocol_version", 1) != 1:
+                await ws.close(code=1002, message=b"unsupported protocol version")
+                return
             if ws is not None:
                 sid = id(ws)
                 meta = self._socket_meta.get(sid)
@@ -796,6 +805,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                         meta["client_disconnect_reason"] = client_reason
                         if self._disconnect_history and not self._disconnect_history[-1].get("plugin_reason"):
                             self._disconnect_history[-1]["plugin_reason"] = client_reason
+                if "protocol_version" in data:
+                    await ws.send_json({"type": "bridge_capabilities", "mail_delivery_ack": True})
             # Синхронизируем архив 3 сезона из плагина при первом подключении
             self.create_tracked_task(self.ensure_season3_synced())
             return
@@ -900,6 +911,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 "mem_used": int(data.get("mem_used", 0)),
                 "mem_max": int(data.get("mem_max", 0)),
                 "players": [str(p) for p in raw_players if p] if isinstance(raw_players, list) else [],
+                "queued_packets": data.get("queued_packets") if isinstance(data.get("queued_packets"), int) else None,
             }
             self._recompute_stats()
             online_changed = (self.mc_online != old_online)
@@ -912,16 +924,28 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             if online_changed:
                 self.create_tracked_task(self.update_bot_presence())
 
-            # Мониторинг просадки TPS (< 16.0)
+            # Статистика поступает раз в 5 секунд: один случайный пик не повод для алерта.
             now = time.time()
-            if self.mc_tps < 16.0 and (now - self.last_tps_alert_time) > 600:
+            if now - self._last_performance_sample > 30:
+                self._degraded_samples = 0
+                self._degraded_since = None
+            self._last_performance_sample = now
+            if self.mc_tps < 16.0 or self.mc_mspt >= 50.0:
+                self._degraded_samples += 1
+                if self._degraded_since is None:
+                    self._degraded_since = now
+            else:
+                self._degraded_samples = 0
+                self._degraded_since = None
+            if self._degraded_samples >= 3 and now - self._degraded_since >= 10 and now - self.last_tps_alert_time > 600:
                 self.last_tps_alert_time = now
                 admin_ch = self.bot.get_channel(Config.ADMIN_LOG_CHANNEL_ID) or self.bot.get_channel(Config.LOG_CHANNEL_ID)
                 if admin_ch and isinstance(admin_ch, discord.TextChannel):
                     embed = discord.Embed(
-                        title="Внимание: Просадка TPS на сервере",
+                        title="Внимание: устойчивая деградация Minecraft",
                         description=(
                             f"**Текущий TPS:** `{self.mc_tps:.2f}` (норма: 20.0)\n"
+                            f"**MSPT:** `{self.mc_mspt:.1f}` (бюджет такта: 50 мс)\n"
                             f"**Онлайн игроков:** `{self.mc_online} / {self.mc_max}`\n\n"
                             "На сервере возможна перегрузка или задержки."
                         ),
@@ -945,7 +969,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 if skin:
                     self.db.record_player_skin(player, skin)
                 events_ch = self.get_events_channel()
-                if events_ch:
+                if events_ch and log_enabled(self.db, events_ch.guild.id, "minecraft_join"):
                     clean_player = discord.utils.escape_markdown(str(player))
                     skin_url = get_skin_avatar_url(player, skin, self.db)
                     embed = discord.Embed(
@@ -976,7 +1000,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             player = data.get("player")
             if player:
                 events_ch = self.get_events_channel()
-                if events_ch:
+                if events_ch and log_enabled(self.db, events_ch.guild.id, "minecraft_leave"):
                     clean_player = discord.utils.escape_markdown(str(player))
                     skin_url = get_skin_avatar_url(player, None, self.db)
                     embed = discord.Embed(
@@ -1009,7 +1033,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             self.db.record_death_coords(player, world, x, y, z, translated_death)
 
             events_ch = self.get_events_channel()
-            if events_ch:
+            if events_ch and log_enabled(self.db, events_ch.guild.id, "minecraft_death"):
                 skin_url = get_skin_avatar_url(player, None, self.db)
                 world_ru = {"world": "Верхний мир", "world_nether": "Незер", "world_the_end": "Энд"}.get(str(world), str(world))
                 embed = discord.Embed(
@@ -1174,30 +1198,43 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         # 18. Внутриигровая почта: отправка письма (/mail send)
         elif p_type == "send_mail":
-            sender = data.get("sender", "Неизвестный").strip()
-            recipient = data.get("recipient", "").strip()
-            text = data.get("text", "").strip()
-            if sender and recipient and text:
-                mail_id = self.db.send_offline_mail(sender, recipient, text)
-                await self.broadcast_packet({
-                    "type": "mail_result",
-                    "sender": sender,
-                    "recipient": recipient,
-                    "success": True,
-                    "mail_id": mail_id,
-                })
+            from uuid import UUID
+
+            sender, recipient, text = (data.get(field) for field in ("sender", "recipient", "text"))
+            if not all(isinstance(value, str) and value.strip() for value in (sender, recipient, text)):
+                return
+            delivery_id = data.get("delivery_id")
+            if delivery_id is not None:
+                if not isinstance(delivery_id, str) or len(delivery_id) != 36:
+                    return
+                try:
+                    delivery_id = str(UUID(delivery_id))
+                except ValueError:
+                    return
+            mail_id = await asyncio.to_thread(self.db.send_offline_mail, sender, recipient, text, delivery_id)
+            result = {"type": "mail_result", "sender": sender, "recipient": recipient, "success": True, "mail_id": mail_id}
+            if delivery_id:
+                result["delivery_id"] = delivery_id
+            if ws is not None:
+                await ws.send_json(result)
+            else:
+                await self.broadcast_packet(result)
 
         # 19. Внутриигровая почта: получение писем (/mail read)
         elif p_type == "get_mail":
-            player = data.get("player", "").strip()
-            if player:
-                unread = self.db.get_unread_mail(player)
-                self.db.mark_mail_read(player)
-                await self.broadcast_packet({
-                    "type": "mail_inbox",
-                    "player": player,
-                    "mails": unread,
-                })
+            player = data.get("player")
+            if isinstance(player, str) and player.strip():
+                unread = await asyncio.to_thread(self.db.get_unread_mail, player, 20)
+                result = {"type": "mail_inbox", "player": player, "mails": unread}
+                if ws is not None:
+                    await ws.send_json(result)
+                else:
+                    await self.broadcast_packet(result)
+
+        elif p_type == "mail_read_ack":
+            player, ids = data.get("player"), data.get("mail_ids")
+            if isinstance(player, str) and isinstance(ids, list) and 1 <= len(ids) <= 20 and all(type(item) is int and 0 < item < 2**63 for item in ids):
+                await asyncio.to_thread(self.db.mark_mail_delivered, player, ids)
 
         # 20. Внутриигровая почта: проверка количества писем при входе
         elif p_type == "check_mail":
@@ -1680,11 +1717,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 mem_m = st.get("mem_max", 0)
 
                 last_drop = meta.get("client_disconnect_reason") or "—"
+                queued = st.get("queued_packets")
                 val = (
                     f"• **Маршрут:** `{ws_url}`\n"
                     f"• **IP / Пинг (RTT):** `{remote_ip}` | `{rtt_str}`\n"
                     f"• **Сервер:** Онлайн `{online}/{mx}` | TPS `{tps:.2f}` (`{mspt:.1f} mspt`) | ОЗУ `{mem_u}/{mem_m} МБ`\n"
                     f"• **Пакеты:** `{pkts}` шт. (посл. `{pkt_type}` `{last_pkt_sec}с` назад)\n"
+                    f"• **Очередь плагина:** `{queued if queued is not None else 'не сообщается'}`\n"
                     f"• **Сессия:** `{conn_sec // 60} мин. {conn_sec % 60} сек.` | Прошл. обрыв: `{last_drop}`"
                 )
                 embed.add_field(name=f"Узел `{srv_id}`", value=val, inline=False)
@@ -1729,6 +1768,14 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         self.db.set_setting("last_auto_db_backup_ts", str(int(now)))
         logger.info("Выполнен автоматический бэкап БД с ротацией: %s", backup_path)
+
+        from cogs.support_backup import create_support_backup
+
+        try:
+            bundle, count, missing = await asyncio.to_thread(create_support_backup, backup_path, self.db.transcripts_dir)
+            logger.info("Полный архив поддержки %s проверен: %s файлов, отсутствуют %s", bundle.name, count, len(missing))
+        except Exception:
+            logger.exception("Не удалось создать полный архив поддержки из %s", backup_path)
 
         ch_id_raw = self.db.get_setting("db_backup_channel_id")
         if ch_id_raw and str(ch_id_raw).isdigit():
@@ -1807,6 +1854,27 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             await ctx.defer(ephemeral=True)
 
         act = (action or "now").strip().lower()
+        if act in ("full", "verify"):
+            from pathlib import Path
+            from cogs.support_backup import create_support_backup, verify_support_backup
+
+            try:
+                if act == "full":
+                    snapshot = await asyncio.to_thread(self.db.backup_db, None, 7, True)
+                    if not snapshot:
+                        return await ctx.send("Не удалось создать копию SQLite.", ephemeral=True)
+                    bundle, count, missing = await asyncio.to_thread(create_support_backup, snapshot, self.db.transcripts_dir)
+                else:
+                    backup_dir = Path(self.db.db_path).resolve().parent / "backups"
+                    bundle = max(backup_dir.glob("tickets_*.support.zip"), key=lambda path: path.stat().st_mtime, default=None)
+                    if bundle is None:
+                        return await ctx.send("Полный архив не найден. Используйте `/db_backup full`.", ephemeral=True)
+                    count, missing = await asyncio.to_thread(verify_support_backup, bundle)
+            except Exception:
+                logger.exception("Ошибка с полным архивом поддержки")
+                return await ctx.send("Проверка или создание полного архива не удались. Подробности в журнале бота.", ephemeral=True)
+            missing_note = f" Отсутствовали ещё в источнике: **{len(missing)}**." if missing else ""
+            return await ctx.send(f"Архив `{bundle.name}` проверен: SQLite открывается, транскриптов доступно **{count}**.{missing_note}", ephemeral=True)
         if act == "channel":
             if channel:
                 self.db.set_setting("db_backup_channel_id", str(channel.id))
@@ -1876,6 +1944,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         await ctx.send(embed=embed, ephemeral=True)
 
     def _build_setup_channels_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        from cogs.ticket_diagnostics import ticket_alert_channel_id, ticket_diagnostics_text
+
         def _fmt_ch(setting_key: str, fallback_id: int) -> str:
             raw = self.db.get_setting(setting_key)
             cid = int(raw) if (raw and str(raw).isdigit() and int(raw) > 0) else int(fallback_id or 0)
@@ -1888,7 +1958,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             title="Настройка каналов бота • Vanilla Land",
             description=(
                 "Выберите нужные каналы в выпадающих списках ниже — изменения сразу сохраняются в базе данных (`bot_settings`).\n"
-                "Для точечного изменения также можно передать параметры прямо в `/setup_channels`."
+                "Канал алертов поддержки можно изменить через `/setup_channels ticket_alert_channel:#канал`."
             ),
             color=Colors.INDIGO,
             timestamp=datetime.now(timezone.utc),
@@ -1902,13 +1972,17 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed.add_field(name="Алерты твинков", value=_fmt_ch("alts_alert_channel_id", Config.ALTS_ALERT_CHANNEL_ID), inline=True)
         embed.add_field(name="Категория тикетов", value=_fmt_ch("tickets_category_id", Config.TICKETS_CATEGORY_ID), inline=True)
         embed.add_field(name="Архив тикетов", value=_fmt_ch("ticket_log_channel_id", Config.LOG_CHANNEL_ID), inline=True)
+        alert_id = ticket_alert_channel_id(self.db, guild.id) if guild else Config.TICKET_ALERT_CHANNEL_ID
+        embed.add_field(name="Алерты поддержки", value=f"<#{alert_id}>" if alert_id else "Отключены", inline=True)
+        embed.add_field(name="Права поддержки", value=ticket_diagnostics_text(guild, self.db), inline=False)
         embed.set_footer(text="Vanilla Land • Конфигурация каналов")
         return embed
 
     # --- КОМАНДА !setup_channels (ЕДИНАЯ НАСТРОЙКА КАНАЛОВ БОТА) ---
-    @commands.command(
+    @commands.hybrid_command(
         name="setup_channels",
         aliases=["настройка_каналов", "каналы_бота", "channels_setup"],
+        description="Настроить каналы бота и проверить доступ к тикетам",
     )
     @commands.has_permissions(administrator=True)
     async def setup_channels_cmd(
@@ -1921,11 +1995,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         alts_channel: Optional[discord.TextChannel] = None,
         tickets_category: Optional[discord.CategoryChannel] = None,
         ticket_log_channel: Optional[discord.TextChannel] = None,
+        ticket_alert_channel: Optional[discord.TextChannel] = None,
     ):
-        if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только администраторам.", ephemeral=True)
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
+
+        if ctx.guild is None:
+            return await ctx.send("Настройка каналов доступна только на сервере.")
 
         updates = {
             "events_channel_id": events_channel,
@@ -1935,6 +2011,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             "alts_alert_channel_id": alts_channel,
             "tickets_category_id": tickets_category,
             "ticket_log_channel_id": ticket_log_channel,
+            f"ticket_alert_channel_id:{ctx.guild.id}": ticket_alert_channel,
         }
         for key, ch_obj in updates.items():
             if ch_obj is not None:
@@ -2684,6 +2761,37 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def top_archive_cmd(self, ctx: commands.Context, category: Optional[str] = None):
         await self.top_cmd(ctx, category=category, season=3)
 
+    async def _change_top_visibility(self, ctx: commands.Context, nickname: str, season: Optional[int], *, hidden: bool):
+        clean_name = nickname.strip()
+        if not clean_name or len(clean_name) > 32 or any(ch.isspace() for ch in clean_name):
+            return await ctx.send("Укажите один игровой ник длиной до 32 символов.", ephemeral=True)
+        if season is not None and season < 1:
+            return await ctx.send("Номер сезона должен быть положительным.", ephemeral=True)
+
+        selected_season = season if season is not None else await asyncio.to_thread(self.db.get_active_season)
+        changed = await asyncio.to_thread(self.db.set_top_player_hidden, selected_season, clean_name, hidden)
+        name = discord.utils.escape_markdown(clean_name)
+        if changed:
+            state = "исключён из топа" if hidden else "возвращён в топ"
+        else:
+            state = "уже исключён из топа" if hidden else "не был исключён из топа"
+        await ctx.send(
+            f"**{name}** {state} за **{selected_season} сезон**. Статистика игрока сохранена.",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.hybrid_command(name="top_remove", aliases=["топ_удалить"], description="Исключить игрока из топа по нику без удаления статистики")
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def top_remove_cmd(self, ctx: commands.Context, nickname: str, season: Optional[int] = None):
+        await self._change_top_visibility(ctx, nickname, season, hidden=True)
+
+    @commands.hybrid_command(name="top_restore", aliases=["топ_вернуть"], description="Вернуть исключённого игрока в топ по нику")
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def top_restore_cmd(self, ctx: commands.Context, nickname: str, season: Optional[int] = None):
+        await self._change_top_visibility(ctx, nickname, season, hidden=False)
+
     # --- КОМАНДА !top_reset (ЗАКРЫТИЕ СЕЗОНА И СБРОС ТОПА) ---
     @commands.command(
         name="top_reset",
@@ -2974,6 +3082,15 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         if not self.active_sockets:
             return await ctx.send("Сервер Minecraft сейчас оффлайн.", ephemeral=True)
+
+        from cogs.action_confirmation import confirm_action
+
+        sockets = set(self.active_sockets)
+        online = str(self.mc_online) if self.last_stats_time and time.time() - self.last_stats_time < 60 else "нет свежих данных"
+        if not await confirm_action(ctx, f"Разослать объявление на **{len(sockets)}** подключённых серверов Minecraft? Игроков онлайн: **{online}**.", is_mod_or_admin):
+            return
+        if sockets != self.active_sockets:
+            return await ctx.send("Подключения моста изменились. Повторите команду.", ephemeral=True)
 
         payload = {
             "type": "announce",
@@ -4067,7 +4184,7 @@ class SetupChannelsView(ui.View):
         self.bridge_cog = bridge_cog
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not is_mod_or_admin(interaction):
+        if not interaction.permissions.administrator:
             await interaction.response.send_message("Недостаточно прав для настройки каналов.", ephemeral=True)
             return False
         return True
@@ -4196,18 +4313,23 @@ class TopLeaderboardView(ui.View):
 
     def build_embed(self) -> discord.Embed:
         cat = self.current_cat
+        hidden = self.db.get_top_hidden_players(self.season) if self.db is not None else set()
+        data = {
+            key: [item for item in self.data.get(key, []) if str(item.get("player", "")).strip().casefold() not in hidden]
+            for key in ("playtime", "diamonds", "debris", "kills", "deaths")
+        }
         if cat in ("playtime", "время", "онлайн"):
-            return self._build_category_embed("playtime", f"Топ по наигранному времени • {self.season} сезон", "Время в игре", is_time=True)
+            return self._build_category_embed("playtime", data["playtime"], f"Топ по наигранному времени • {self.season} сезон", "Время в игре", is_time=True)
         elif cat in ("diamonds", "алмазы", "алмаз"):
-            return self._build_category_embed("diamonds", f"Топ шахтёров (Добыто алмазов) • {self.season} сезон", "Добыто алмазной руды")
+            return self._build_category_embed("diamonds", data["diamonds"], f"Топ шахтёров (Добыто алмазов) • {self.season} сезон", "Добыто алмазной руды")
         elif cat in ("debris", "обломки", "незерит"):
-            return self._build_category_embed("debris", f"Топ искателей незерита • {self.season} сезон", "Добыто древних обломков")
+            return self._build_category_embed("debris", data["debris"], f"Топ искателей незерита • {self.season} сезон", "Добыто древних обломков")
         elif cat in ("kills", "киллы", "убийства", "pvp"):
-            return self._build_category_embed("kills", f"Топ дуэлянтов (PvP Убийства) • {self.season} сезон", "Убийств игроков")
+            return self._build_category_embed("kills", data["kills"], f"Топ дуэлянтов (PvP Убийства) • {self.season} сезон", "Убийств игроков")
         elif cat in ("deaths", "смерти"):
-            return self._build_category_embed("deaths", f"Статистика смертей • {self.season} сезон", "Всего смертей")
+            return self._build_category_embed("deaths", data["deaths"], f"Статистика смертей • {self.season} сезон", "Всего смертей")
         else:
-            return self._build_summary_embed()
+            return self._build_summary_embed(data)
 
     def _format_time(self, ticks: int) -> str:
         total_seconds = max(0, int(ticks)) // 20
@@ -4224,7 +4346,7 @@ class TopLeaderboardView(ui.View):
         else:
             return f"{minutes} мин."
 
-    def _build_summary_embed(self) -> discord.Embed:
+    def _build_summary_embed(self, data: dict) -> discord.Embed:
         embed = discord.Embed(
             title=f"Доска почёта • {self.season} сезон",
             description=(
@@ -4236,7 +4358,7 @@ class TopLeaderboardView(ui.View):
         )
 
         # 1. Время (во всю ширину)
-        pt_list = self.data.get("playtime", [])
+        pt_list = data["playtime"]
         if pt_list:
             lines = [
                 f"`#{i+1}` **{it['player']}** — {self._format_time(it.get('value', 0))}"
@@ -4245,8 +4367,8 @@ class TopLeaderboardView(ui.View):
             embed.add_field(name="Время в игре", value="\n".join(lines), inline=False)
 
         # 2-3. Алмазы и Незерит
-        dia_list = self.data.get("diamonds", [])
-        deb_list = self.data.get("debris", [])
+        dia_list = data["diamonds"]
+        deb_list = data["debris"]
         if dia_list:
             lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0шт." for i, it in enumerate(dia_list[:3])]
             embed.add_field(name="Алмазные руды", value="\n".join(lines), inline=True)
@@ -4255,8 +4377,8 @@ class TopLeaderboardView(ui.View):
             embed.add_field(name="Древние обломки", value="\n".join(lines), inline=True)
 
         # 4-5. PvP и Смерти
-        kills_list = self.data.get("kills", [])
-        deaths_list = self.data.get("deaths", [])
+        kills_list = data["kills"]
+        deaths_list = data["deaths"]
         if kills_list:
             lines = [f"`#{i+1}` **{it['player']}** — {it.get('value', 0):,}\u00A0киллов" for i, it in enumerate(kills_list[:3])]
             embed.add_field(name="PvP Убийства", value="\n".join(lines), inline=True)
@@ -4278,8 +4400,7 @@ class TopLeaderboardView(ui.View):
         embed.set_footer(text=f"Vanilla Land • {self.season} сезон")
         return embed
 
-    def _build_category_embed(self, key: str, title: str, val_label: str, is_time: bool = False) -> discord.Embed:
-        items = self.data.get(key, [])
+    def _build_category_embed(self, key: str, items: list[dict], title: str, val_label: str, is_time: bool = False) -> discord.Embed:
         embed = discord.Embed(
             title=title,
             color=Colors.BLUE,

@@ -271,12 +271,6 @@ class UtilityCog(commands.Cog, name="Утилиты"):
         if not actual_text:
             return await ctx.send("Текст сообщения не может быть пустым.", ephemeral=True)
 
-        if ctx.message:
-            try:
-                await ctx.message.delete()
-            except Exception:
-                pass
-
         # Защита от злоупотреблений пингами: @everyone / @here / @roles разрешены только администраторам
         is_admin = isinstance(ctx.author, discord.Member) and (
             ctx.author.guild_permissions.administrator or ctx.author.id == ctx.guild.owner_id
@@ -286,6 +280,27 @@ class UtilityCog(commands.Cog, name="Утилиты"):
             if is_admin
             else discord.AllowedMentions(everyone=False, users=True, roles=False)
         )
+        if is_admin and not as_embed and re.search(r"@everyone\b|@here\b|<@&\d+>", actual_text):
+            from cogs.action_confirmation import confirm_action
+
+            role_ids = {int(role_id) for role_id in re.findall(r"<@&(\d+)>", actual_text)}
+            mentions_group = "@everyone" in actual_text or "@here" in actual_text
+            audience = sum(
+                not member.bot and target_channel.permissions_for(member).view_channel
+                and (mentions_group or any(role.id in role_ids for role in member.roles))
+                for member in ctx.guild.members
+            )
+            if not await confirm_action(
+                ctx, f"Отправить массовое упоминание в {target_channel.mention}? До **{audience}** получателей по списку участников бота.",
+                lambda interaction: interaction.permissions.administrator,
+            ):
+                return
+
+        if ctx.message:
+            try:
+                await ctx.message.delete()
+            except Exception:
+                pass
 
         ref_msg = None
         if reply_to_id and reply_to_id.strip().isdigit():

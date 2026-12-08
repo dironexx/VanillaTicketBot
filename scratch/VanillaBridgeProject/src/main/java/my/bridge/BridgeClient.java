@@ -9,14 +9,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Queue;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
@@ -37,7 +36,11 @@ public class BridgeClient implements WebSocket.Listener {
     private StringBuilder messageBuffer = new StringBuilder(1024);
     private UniversalScheduler.TaskHandle reconnectTask = null;
     private UniversalScheduler.TaskHandle heartbeatTask = null;
-    private final Queue<String> sendQueue = new ConcurrentLinkedQueue<>();
+    private final BridgeOutbox outbox = new BridgeOutbox();
+    private volatile boolean mailAckSupported;
+    private volatile boolean stopped;
+    private volatile long lastResponseTime;
+    private volatile String connectionIssue = "";
     private final AtomicBoolean isSending = new AtomicBoolean(false);
     private volatile long lastHeartbeatTime = System.currentTimeMillis();
     private volatile String lastWorkingUrl = null;
@@ -165,6 +168,7 @@ public class BridgeClient implements WebSocket.Listener {
             } catch (Exception ignored) {}
             this.reconnectTask = null;
         }
+        this.stopped = false;
         this.isConnecting.set(true);
 
         List<String> candidates = this.buildCandidates();
@@ -177,6 +181,7 @@ public class BridgeClient implements WebSocket.Listener {
         String token = this.plugin.getConfig().getString("bridge.token", "").trim();
         if (token.isEmpty() || "CHANGE_ME_SET_YOUR_BRIDGE_SECRET".equals(token)) {
             this.isConnecting.set(false);
+            this.connectionIssue = "Не задан bridge.token. Исправьте config.yml и выполните /bridge reload.";
             this.plugin.getLogger().warning("[Мост] Не задан bridge.token в config.yml — подключение к мосту отменено.");
             return;
         }
@@ -199,12 +204,17 @@ public class BridgeClient implements WebSocket.Listener {
                 this.httpClient.newWebSocketBuilder()
                         .connectTimeout(timeout)
                         .header("Authorization", "Bearer " + token)
-                        .header("User-Agent", "Mozilla/5.0 VanillaBridge/1.4 (Minecraft Server; Anti-RKN)")
+                        .header("User-Agent", "Mozilla/5.0 VanillaBridge/" + this.plugin.getPluginMeta().getVersion() + " (Minecraft Server; Anti-RKN)")
                         .header("Origin", "https://vanillaland.fun")
                         .buildAsync(URI.create(fullUrl), this)
                         .whenComplete((ws, throwable) -> {
                             this.isConnecting.set(false);
+                            if (this.stopped || !this.plugin.isEnabled()) {
+                                if (ws != null) ws.abort();
+                                return;
+                            }
                             if (throwable != null) {
+                                this.connectionIssue = explainConnectionFailure(throwable);
                                 if (debug) {
                                     this.plugin.getLogger().warning("[Мост Debug] Способ (" + (idx + 1) + "/" + candidates.size() + ") недоступен (" + targetWsUrl + "): " + throwable.getMessage());
                                 } else {
@@ -215,8 +225,10 @@ public class BridgeClient implements WebSocket.Listener {
                                     }
                                 }
                                 this.candidateIndex.incrementAndGet();
-                                this.handleDisconnect("Connect failed: " + throwable.getMessage(), true);
+                                this.handleDisconnect(this.connectionIssue, false);
                             } else {
+                                if (ws.isInputClosed()) return;
+                                this.connectionIssue = "";
                                 this.webSocket = ws;
                                 this.isConnected.set(true);
                                 this.reconnectAttempts.set(0);
@@ -231,6 +243,7 @@ public class BridgeClient implements WebSocket.Listener {
                             }
                         });
             } catch (Exception e) {
+                this.connectionIssue = explainConnectionFailure(e);
                 this.isConnecting.set(false);
                 long now = System.currentTimeMillis();
                 if (debug || now - this.lastOfflineLogTime > 30000L) {
@@ -238,7 +251,7 @@ public class BridgeClient implements WebSocket.Listener {
                     this.plugin.getLogger().warning("[Мост] Ошибка инициализации сокета для " + targetWsUrl + ": " + e.getMessage());
                 }
                 this.candidateIndex.incrementAndGet();
-                this.handleDisconnect("Init exception: " + e.getMessage(), true);
+                this.handleDisconnect(this.connectionIssue, false);
             }
         });
     }
@@ -253,6 +266,8 @@ public class BridgeClient implements WebSocket.Listener {
     }
 
     public synchronized void disconnect() {
+        this.stopped = true;
+        this.connectionIssue = "";
         this.isConnected.set(false);
         this.isConnecting.set(false);
         this.stopHeartbeat();
@@ -272,7 +287,8 @@ public class BridgeClient implements WebSocket.Listener {
             this.webSocket = null;
         }
         this.messageBuffer.setLength(0);
-        this.sendQueue.clear();
+        this.outbox.disconnect();
+        this.mailAckSupported = false;
         this.isSending.set(false);
     }
 
@@ -289,40 +305,74 @@ public class BridgeClient implements WebSocket.Listener {
     }
 
     public void send(String jsonPayload) {
-        if (!this.isConnected.get() || this.webSocket == null) {
-            return;
+        try {
+            if (this.stopped) return;
+            String type = BridgePackets.object(jsonPayload).get("type").getAsString();
+            if (this.outbox.add(jsonPayload, type, this.isConnected.get(), System.currentTimeMillis())) {
+                this.drainQueue();
+            }
+        } catch (RuntimeException e) {
+            this.plugin.getLogger().warning("[Мост] Пакет не прошёл проверку JSON.");
         }
-        this.sendQueue.offer(jsonPayload);
-        this.drainQueue();
     }
 
-    private void drainQueue() {
-        if (this.webSocket == null || !this.isConnected.get()) {
-            this.sendQueue.clear();
-            this.isSending.set(false);
+    public boolean sendMail(BridgePackets.OutgoingMail mail) {
+        if (this.stopped || !this.outbox.addMail(mail, System.currentTimeMillis())) return false;
+        this.drainQueue();
+        return true;
+    }
+
+    public int queuedPackets() {
+        return this.outbox.size(System.currentTimeMillis());
+    }
+
+    public String statusDetails() {
+        long received = this.lastResponseTime;
+        String age = received == 0 ? "ответов ещё не было" : Math.max(0, (System.currentTimeMillis() - received) / 1000) + " с назад";
+        String issue = this.connectionIssue;
+        if (issue.isBlank() && this.isConnected() && !this.mailAckSupported) issue = "Почта ожидает подтверждения поддержки от бота.";
+        return "Последний ответ: " + age + " • Очередь: " + queuedPackets() + " • Последний обрыв: "
+                + (this.lastDisconnectReason.isBlank() ? "—" : this.lastDisconnectReason)
+                + (issue.isBlank() ? "" : "\n" + issue);
+    }
+
+    static String routeLabel(String raw) {
+        try {
+            URI uri = URI.create(raw);
+            if (uri.getHost() == null || uri.getScheme() == null) return "—";
+            return new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), null, null).toString();
+        } catch (IllegalArgumentException | java.net.URISyntaxException e) {
+            return "—";
+        }
+    }
+
+    private synchronized void drainQueue() {
+        WebSocket socket = this.webSocket;
+        if (socket == null || !this.isConnected.get() || this.stopped) {
             return;
         }
         if (this.isSending.compareAndSet(false, true)) {
-            String next = this.sendQueue.poll();
+            BridgeOutbox.Frame next = this.outbox.take(this.mailAckSupported, System.currentTimeMillis());
             if (next == null) {
                 this.isSending.set(false);
                 return;
             }
             try {
-                this.webSocket.sendText(next, true).whenComplete((ws, throwable) -> {
-                    this.isSending.set(false);
-                    if (throwable != null) {
-                        this.plugin.getLogger().warning("Ошибка передачи пакета через WebSocket: " + throwable.getMessage());
-                        this.handleDisconnect("Send error: " + throwable.getMessage(), false);
-                    } else {
-                        this.drainQueue();
-                    }
-                });
+                socket.sendText(next.payload(), true).whenComplete((ws, throwable) -> this.finishSend(socket, next, throwable));
             } catch (Exception e) {
-                this.isSending.set(false);
-                this.plugin.getLogger().warning("Исключение при отправке пакета: " + e.getMessage());
-                this.handleDisconnect("sendText exception: " + e.getMessage(), false);
+                this.finishSend(socket, next, e);
             }
+        }
+    }
+
+    private synchronized void finishSend(WebSocket socket, BridgeOutbox.Frame frame, Throwable failure) {
+        if (failure != null && !this.stopped) this.outbox.requeue(frame, System.currentTimeMillis());
+        if (socket != this.webSocket || this.stopped) return;
+        this.isSending.set(false);
+        if (failure != null) {
+            this.handleDisconnect("Сеть: не удалось передать пакет.", false);
+        } else {
+            this.drainQueue();
         }
     }
 
@@ -355,9 +405,8 @@ public class BridgeClient implements WebSocket.Listener {
 
     public synchronized void handleDisconnect(String reason, boolean fastFailover) {
         boolean wasOpen = this.isConnected.get();
-        if (wasOpen && reason != null && !reason.isEmpty()) {
-            this.lastDisconnectReason = reason;
-        } else if ((this.lastDisconnectReason == null || this.lastDisconnectReason.isEmpty()) && reason != null && !reason.isEmpty()) {
+        if (this.stopped) return;
+        if (reason != null && !reason.isEmpty()) {
             this.lastDisconnectReason = reason;
         }
         if (!wasOpen && !this.isConnecting.get() && (this.reconnectTask != null && !this.reconnectTask.isCancelled())) {
@@ -372,14 +421,18 @@ public class BridgeClient implements WebSocket.Listener {
             } catch (Exception ignored) {}
             this.webSocket = null;
         }
-        this.sendQueue.clear();
+        this.outbox.disconnect();
+        this.mailAckSupported = false;
         this.isSending.set(false);
         this.scheduleReconnect(fastFailover);
     }
 
     @Override
     public void onOpen(WebSocket webSocket) {
-        WebSocket.Listener.super.onOpen(webSocket);
+        if (this.stopped || !this.plugin.isEnabled()) {
+            webSocket.abort();
+            return;
+        }
         this.webSocket = webSocket;
         this.isConnected.set(true);
         webSocket.request(1L);
@@ -387,21 +440,15 @@ public class BridgeClient implements WebSocket.Listener {
             String sId = this.plugin.getConfig().getString("server-id", "main");
             String route = this.lastWorkingUrl != null ? this.lastWorkingUrl : this.plugin.getConfig().getString("bridge.ws-url", "");
             String discReason = this.lastDisconnectReason != null ? this.lastDisconnectReason : "";
-            String hs = String.format(
-                    Locale.US,
-                    "{\"type\":\"handshake\",\"server_id\":\"%s\",\"ws_url\":\"%s\",\"last_disconnect_reason\":\"%s\"}",
-                    VanillaBridge.escapeJson(sId),
-                    VanillaBridge.escapeJson(route),
-                    VanillaBridge.escapeJson(discReason)
-            );
-            this.send(hs);
-            this.plugin.sendServerStats();
+            this.send(BridgePackets.encode(new BridgePackets.Handshake(sId, routeLabel(route), discReason)));
         } catch (Exception ignored) {}
     }
 
     @Override
     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+        if (webSocket != this.webSocket || this.stopped) return null;
         this.lastHeartbeatTime = System.currentTimeMillis();
+        this.lastResponseTime = this.lastHeartbeatTime;
         this.messageBuffer.append(data);
         if (last) {
             String fullMessage = this.messageBuffer.toString();
@@ -411,7 +458,22 @@ public class BridgeClient implements WebSocket.Listener {
                 this.messageBuffer.setLength(0);
             }
             UniversalScheduler.runGlobal(this.plugin, () -> {
+                if (webSocket != this.webSocket || this.stopped) return;
                 try {
+                    var packet = BridgePackets.object(fullMessage);
+                    String type = packet.get("type").getAsString();
+                    if (type.equals("bridge_capabilities")) {
+                        this.mailAckSupported = packet.has("mail_delivery_ack") && packet.get("mail_delivery_ack").getAsBoolean();
+                        this.drainQueue();
+                        return;
+                    }
+                    if (type.equals("mail_result")) {
+                        var result = BridgePackets.MailResult.parse(fullMessage);
+                        if (result.delivery_id() != null && this.outbox.acknowledge(result.delivery_id())) {
+                            BridgeMail.notifyResult(this.plugin, result);
+                        }
+                        return;
+                    }
                     this.plugin.handleIncomingMessage(fullMessage);
                 } catch (Exception e) {
                     this.plugin.getLogger().log(Level.WARNING, "Ошибка обработки сообщения от Discord: " + e.getMessage(), e);
@@ -424,31 +486,36 @@ public class BridgeClient implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onPing(WebSocket webSocket, ByteBuffer message) {
+        if (webSocket != this.webSocket || this.stopped) return null;
         this.lastHeartbeatTime = System.currentTimeMillis();
+        this.lastResponseTime = this.lastHeartbeatTime;
         webSocket.request(1L);
         return WebSocket.Listener.super.onPing(webSocket, message);
     }
 
     @Override
     public CompletionStage<?> onPong(WebSocket webSocket, ByteBuffer message) {
+        if (webSocket != this.webSocket || this.stopped) return null;
         this.lastHeartbeatTime = System.currentTimeMillis();
+        this.lastResponseTime = this.lastHeartbeatTime;
         webSocket.request(1L);
         return WebSocket.Listener.super.onPong(webSocket, message);
     }
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-        this.plugin.getLogger().info("Соединение с Discord ботом закрыто (" + statusCode + ": " + reason + ").");
+        if (webSocket != this.webSocket || this.stopped) return null;
+        this.connectionIssue = statusCode == 1002 ? "Версии протокола не совпадают. Обновите бот и плагин." : "";
         this.candidateIndex.incrementAndGet();
-        this.handleDisconnect("onClose: " + statusCode, true);
+        this.handleDisconnect(this.connectionIssue.isBlank() ? "Соединение закрыто (" + statusCode + ")." : this.connectionIssue, false);
         return WebSocket.Listener.super.onClose(webSocket, statusCode, reason);
     }
 
     @Override
     public void onError(WebSocket webSocket, Throwable error) {
-        this.plugin.getLogger().warning("Ошибка сокета моста: " + (error != null ? error.getMessage() : "unknown"));
+        if (webSocket != this.webSocket || this.stopped) return;
         this.candidateIndex.incrementAndGet();
-        this.handleDisconnect("onError: " + (error != null ? error.getMessage() : "unknown"), true);
+        this.handleDisconnect("Сеть: соединение прервано.", false);
         WebSocket.Listener.super.onError(webSocket, error);
     }
 
@@ -462,14 +529,9 @@ public class BridgeClient implements WebSocket.Listener {
         if (this.reconnectTask != null && !this.reconnectTask.isCancelled()) {
             return;
         }
-        int delaySec;
-        if (fastFailover) {
-            // Быстрый перебор следующего кандидата (1 сек) без спама в консоль
-            delaySec = 1;
-        } else {
-            int attempt = this.reconnectAttempts.getAndIncrement();
-            delaySec = Math.min(15, Math.max(3, 3 + attempt * 2));
-        }
+        int attempt = this.reconnectAttempts.getAndIncrement();
+        int delaySec = Math.min(60, (fastFailover ? 1 : 2) << Math.min(6, attempt));
+        if (!this.connectionIssue.isBlank() && !this.connectionIssue.startsWith("Сеть:")) delaySec = 60;
         boolean debug = this.plugin.getConfig().getBoolean("bridge.debug", false);
         if (debug) {
             this.plugin.getLogger().info("[Мост Debug] Повторное подключение запланировано через " + delaySec + " сек...");
@@ -485,6 +547,20 @@ public class BridgeClient implements WebSocket.Listener {
             this.isConnecting.set(false);
             this.connect();
         }, (long) delaySec * 20L);
+    }
+
+    static String explainConnectionFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof WebSocketHandshakeException handshake) {
+                return switch (handshake.getResponse().statusCode()) {
+                    case 401, 403 -> "Бот отклонил ключ. Проверьте bridge.token и BRIDGE_SECRET, затем /bridge reload.";
+                    case 404 -> "WebSocket не найден. Проверьте bridge.ws-url и путь /ws.";
+                    default -> "Сеть: WebSocket недоступен (HTTP " + handshake.getResponse().statusCode() + ").";
+                };
+            }
+            if (cause instanceof IllegalArgumentException) return "Некорректный bridge.ws-url. Проверьте схему ws:// или wss://.";
+        }
+        return "Сеть: не удалось установить соединение. Подробности — /bridge test.";
     }
 
     /**
@@ -552,7 +628,7 @@ public class BridgeClient implements WebSocket.Listener {
                             HttpRequest req = HttpRequest.newBuilder()
                                     .uri(URI.create(healthUrl))
                                     .timeout(Duration.ofSeconds(3L))
-                                    .header("User-Agent", "VanillaBridge/1.4")
+                                    .header("User-Agent", "VanillaBridge/" + this.plugin.getPluginMeta().getVersion())
                                     .GET()
                                     .build();
                             HttpResponse<String> resp = this.httpClient.send(req, HttpResponse.BodyHandlers.ofString());

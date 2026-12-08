@@ -2,19 +2,21 @@ import asyncio
 import io
 import logging
 import re
+import sqlite3
 import time
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from typing import Optional
 
 import discord
-from discord import ui
+from discord import app_commands, ui
 from discord.ext import commands
 
 from config import Config
 from database import DatabaseManager
 from design import AG, Colors
 from cogs.verification import get_mute_role, get_all_mute_roles
+from cogs.log_settings import LOG_CATEGORIES, log_enabled, log_setting_key
 
 logger = logging.getLogger("VanillaBot.Logs")
 
@@ -142,6 +144,19 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         oldest_id = self._msg_order.popleft()
         self._pop_cached_message(oldest_id)
 
+    async def _is_private_log_source(self, channel: Optional[discord.abc.Messageable], channel_id: int) -> bool:
+        if channel is None or isinstance(channel, discord.PartialMessageable):
+            return True
+        if isinstance(channel, discord.Thread) and channel.is_private():
+            return True
+        if (getattr(channel, "name", None) or "").startswith("тикет-"):
+            return True
+        try:
+            return await asyncio.to_thread(self.db.is_ticket_channel, channel_id)
+        except sqlite3.Error as err:
+            logger.warning("Не удалось проверить приватность журнала для канала %s: %s", channel_id, err)
+            return True
+
     async def _resolve_message_deleter(self, guild: discord.Guild, author_id: int, channel_id: int) -> str:
         """Определяет по Audit Log, кто удалил сообщение (с учётом счётчика count, чтобы не путать с прошлыми удалениями)."""
         try:
@@ -234,6 +249,8 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
                 except Exception:
                     pass
 
+        if not log_enabled(self.db, guild.id, "antiraid"):
+            return
         alert_ch = self.get_admin_channel(guild) or self.get_log_channel(guild)
         if not alert_ch:
             return
@@ -324,6 +341,25 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
     NEWS_COMMENTS_CHANNEL_ID = 1472600303051210937
 
     # --- АНТИ-ИНВАЙТ (ЗАЩИТА ОТ РЕКЛАМЫ ДС-СЕРВЕРОВ) ---
+    @commands.hybrid_command(name="log_settings", aliases=["настройка_логов", "логи"], description="Посмотреть или переключить категории журналов Discord и Minecraft")
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    @app_commands.choices(category=[app_commands.Choice(name=label, value=key) for key, label in LOG_CATEGORIES.items()])
+    async def log_settings_cmd(self, ctx: commands.Context, category: Optional[str] = None, enabled: Optional[bool] = None):
+        if category is None and enabled is None:
+            lines = [
+                f"• {'Вкл' if log_enabled(self.db, ctx.guild.id, key) else 'Выкл'} — {label} (`{key}`)"
+                for key, label in LOG_CATEGORIES.items()
+            ]
+            embed = AG.embed(title="Настройки журналов", description="\n".join(lines), footer="Переключение: /log_settings category:… enabled:…")
+            return await ctx.send(embed=embed, ephemeral=True)
+        key = (category or "").strip().lower()
+        if key not in LOG_CATEGORIES or enabled is None:
+            return await ctx.send("Выберите категорию и состояние. Список категорий: `/log_settings`.", ephemeral=True)
+        await asyncio.to_thread(self.db.set_setting, log_setting_key(ctx.guild.id, key), "1" if enabled else "0")
+        state = "включены" if enabled else "выключены"
+        await ctx.send(f"**{LOG_CATEGORIES[key]}**: {state}.", ephemeral=True)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if (
@@ -341,7 +377,9 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
             return
 
-        await self._cache_message(message)
+        private_source = await self._is_private_log_source(message.channel, message.channel.id)
+        if not private_source:
+            await self._cache_message(message)
 
         # Игнорируем администрацию и модераторов
         if is_mod_or_admin(message.author):
@@ -458,18 +496,18 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
                     logger.error(f"Ошибка мута нарушителя за рекламу: {e}")
 
             # 4. Лог в канал Администрации
-            admin_ch = self.get_admin_channel(guild)
+            admin_ch = self.get_admin_channel(guild) if log_enabled(self.db, guild.id, "automod") else None
             if admin_ch:
+                source = "Приватный канал" if private_source else message.channel.mention
+                details = "" if private_source else f"\n\n**Текст удалённого сообщения:**\n```{content_copy[:1500]}```"
                 alert_embed = AG.embed(
                     title="Автомодерация • Мут за рекламу",
                     description=(
                         f"Пользователю автоматически выдан **мут на 1 час** (решение о бане — кнопкой ниже).\n\n"
                         f"• **Нарушитель:** {author.mention} (`{author.name}` | ID: `{author.id}`)\n"
-                        f"• **Канал:** {message.channel.mention}\n"
+                        f"• **Канал:** {source}\n"
                         f"• **Тип нарушения:** `{violation_type}`\n"
-                        f"• **Причина:** `АвтоМодерация - реклама`\n\n"
-                        f"**Текст удалённого сообщения:**\n"
-                        f"```{content_copy[:1500]}```"
+                        f"• **Причина:** `АвтоМодерация - реклама`{details}"
                     ),
                     color=Colors.RED,
                     thumbnail=author.display_avatar.url,
@@ -482,9 +520,14 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
     async def on_message_delete(self, message: discord.Message):
         if message.author.bot or not message.guild:
             return
+        if not log_enabled(self.db, message.guild.id, "discord_delete"):
+            self._pop_cached_message(message.id)
+            return
 
         log_ch = self.get_log_channel(message.guild)
         if not log_ch or log_ch.id == message.channel.id:
+            return
+        if await self._is_private_log_source(message.channel, message.channel.id):
             return
 
         if message.clean_content:
@@ -569,8 +612,12 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
             logger.debug("Не удалось отправить лог удаления сообщения %s: %s", message.id, send_err)
 
     async def _send_cached_delete_log(self, guild: discord.Guild, channel_id: int, msg_id: int, cached: dict) -> None:
+        if not log_enabled(self.db, guild.id, "discord_delete"):
+            return
         log_ch = self.get_log_channel(guild)
         if not log_ch or log_ch.id == channel_id:
+            return
+        if await self._is_private_log_source(guild.get_channel_or_thread(channel_id), channel_id):
             return
         raw_content = cached.get("content") or ("[Без текста]" if cached.get("attachments") else "[Содержимое недоступно]")
         content = raw_content[:1000] + "..." if len(raw_content) > 1000 else raw_content
@@ -645,9 +692,13 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         if before.author.bot or not before.guild or before.clean_content == after.clean_content:
             return
+        if not log_enabled(self.db, before.guild.id, "discord_edit"):
+            return
 
         log_ch = self.get_log_channel(before.guild)
         if not log_ch or log_ch.id == before.channel.id:
+            return
+        if await self._is_private_log_source(before.channel, before.channel.id):
             return
 
         old_text = before.clean_content or "*[Пусто]*"
@@ -673,9 +724,34 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         except Exception:
             pass
 
+    async def _send_welcome(self, member: discord.Member) -> None:
+        if member.bot or member.pending:
+            return
+        channel = member.guild.get_channel(Config.WELCOME_CHANNEL_ID)
+        if not isinstance(channel, discord.TextChannel) or not log_enabled(self.db, member.guild.id, "welcome"):
+            return
+        if not await asyncio.to_thread(self.db.claim_member_event, member.id, f"welcome:{member.guild.id}", window_sec=45.0):
+            return
+        embed = AG.embed(
+            title="🌿 Добро пожаловать в Vanilla Land!",
+            description=f"{member.mention}, рады видеть тебя у нас. Осваивайся и приятной игры!",
+            color=Colors.DARK,
+            footer=None,
+        )
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as err:
+            logger.warning("Не удалось отправить приветствие в канал %s: %s", channel.id, err)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if before.pending and not after.pending:
+            await self._send_welcome(after)
+
     # --- ЛОГ ВХОДА УЧАСТНИКА (С ТРОЙНОЙ ЗАЩИТОЙ ОТ ДУБЛИРОВАНИЯ) ---
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
+        await self._send_welcome(member)
         now = time.time()
         evt_key = f"{member.id}:join"
 
@@ -717,6 +793,8 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
         except Exception:
             pass
 
+        if not log_enabled(self.db, member.guild.id, "discord_join"):
+            return
         log_ch = self.get_log_channel(member.guild)
         if not log_ch:
             return
@@ -758,6 +836,8 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
     # --- ЛОГ ВЫХОДА УЧАСТНИКА ---
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
+        if not log_enabled(self.db, member.guild.id, "discord_leave"):
+            return
         now = time.time()
         evt_key = f"{member.id}:remove"
 

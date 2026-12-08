@@ -742,6 +742,14 @@ class DatabaseManager:
             cursor.execute("SELECT 1 FROM active_tickets WHERE user_id = ?", (user_id,))
             return cursor.fetchone() is not None
 
+    def save_ticket_transcript(self, channel_id: int, transcript_file: str) -> None:
+        """Запоминает сохранённую переписку до закрытия ветки в Discord."""
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE ticket_history SET transcript_file = ? WHERE dc_channel_id = ? AND status = 'open'",
+                (transcript_file, channel_id),
+            )
+
     def close_ticket(
         self,
         channel_id: int,
@@ -1019,6 +1027,20 @@ class DatabaseManager:
             cursor.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
             row = cursor.fetchone()
             return row[0] if row else default
+
+    def set_top_player_hidden(self, season: int, nickname: str, hidden: bool) -> bool:
+        key = f"top_hidden:{season}:{nickname.strip().casefold()}"
+        with self._get_connection() as conn:
+            if hidden:
+                cursor = conn.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)", (key, nickname))
+            else:
+                cursor = conn.execute("DELETE FROM bot_settings WHERE key = ?", (key,))
+            return cursor.rowcount > 0
+
+    def get_top_hidden_players(self, season: int) -> set[str]:
+        with self._get_connection() as conn:
+            rows = conn.execute("SELECT value FROM bot_settings WHERE key GLOB ?", (f"top_hidden:{season}:*",))
+            return {nickname.strip().casefold() for nickname, in rows}
 
     # --- СТАТИСТИКА СМЕРТЕЙ (ПРЕМИЯ ДАРВИНА) ---
     def record_player_death(self, player_name: str, reason: str):
@@ -1890,28 +1912,44 @@ class DatabaseManager:
             ]
 
     # --- ВНУТРИИГРОВАЯ ПОЧТА (OFFLINE MAIL) ---
-    def send_offline_mail(self, sender: str, recipient: str, message: str) -> int:
+    def send_offline_mail(self, sender: str, recipient: str, message: str, delivery_id: Optional[str] = None) -> int:
         now_str = get_msk_now_str()
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            key = f"bridge_mail_delivery:{delivery_id}" if delivery_id else None
+            if key:
+                cursor.execute("BEGIN IMMEDIATE")
+                stored = cursor.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+                if stored:
+                    return int(stored[0])
             cursor.execute(
                 "INSERT INTO offline_mail (sender, recipient, message, sent_at, is_read) VALUES (?, ?, ?, ?, 0)",
                 (sender.strip(), recipient.strip(), message.strip(), now_str),
             )
+            mail_id = cursor.lastrowid or 0
+            if key:
+                conn.execute("INSERT INTO bot_settings (key, value) VALUES (?, ?)", (key, str(mail_id)))
             conn.commit()
-            return cursor.lastrowid or 0
+            return mail_id
 
-    def get_unread_mail(self, recipient: str) -> list[dict]:
+    def get_unread_mail(self, recipient: str, limit: int = -1) -> list[dict]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT id, sender, message, sent_at FROM offline_mail WHERE recipient = ? COLLATE NOCASE AND is_read = 0 ORDER BY id ASC",
-                (recipient.strip(),),
+                "SELECT id, sender, message, sent_at FROM offline_mail WHERE recipient = ? COLLATE NOCASE AND is_read = 0 ORDER BY id ASC LIMIT ?",
+                (recipient.strip(), limit),
             )
             return [
                 {"id": r[0], "sender": r[1], "message": r[2], "sent_at": r[3]}
                 for r in cursor.fetchall()
             ]
+
+    def mark_mail_delivered(self, recipient: str, ids: list[int]) -> None:
+        with self._get_connection() as conn:
+            conn.executemany(
+                "UPDATE offline_mail SET is_read = 1 WHERE recipient = ? COLLATE NOCASE AND id = ?",
+                ((recipient, mail_id) for mail_id in ids),
+            )
 
     def count_unread_mail(self, recipient: str) -> int:
         with self._get_connection() as conn:

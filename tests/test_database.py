@@ -68,6 +68,19 @@ class DatabaseTests(unittest.TestCase):
         next_t = self.db.get_next_ticket_number()
         self.assertEqual(next_t, 43)
 
+    def test_reconciled_ticket_keeps_saved_transcript(self):
+        ticket_num = self.db.get_next_ticket_number()
+        self.db.save_ticket(1001, 555, "UserA", ticket_num=ticket_num)
+
+        self.db.save_ticket_transcript(1001, "transcripts/ticket-1001.txt")
+        self.assertTrue(self.db.is_ticket_channel(1001))
+        self.assertEqual(self.db.get_ticket_history()[0]["status"], "open")
+
+        self.db.delete_ticket(1001)
+        history = self.db.get_ticket_history()[0]
+        self.assertEqual(history["status"], "closed")
+        self.assertEqual(history["transcript_file"], "transcripts/ticket-1001.txt")
+
     def test_claim_member_event_deduplication(self):
         # Первое событие должно быть захвачено
         self.assertTrue(self.db.claim_member_event(12345, "join", window_sec=10.0))
@@ -100,6 +113,35 @@ class DatabaseTests(unittest.TestCase):
         rotated = [b for b in backups if b["name"] != "tickets_auto_backup.db"]
         self.assertLessEqual(len(rotated), 7)
         self.assertTrue(any(b["name"] == "tickets_auto_backup.db" for b in backups))
+
+    def test_support_backup_restores_transcript_paths(self):
+        from cogs.support_backup import create_support_backup, verify_support_backup
+
+        transcript = Path(self.db.transcripts_dir) / "ticket-42.txt"
+        transcript.write_text("Связь восстановлена ✓", encoding="utf-8")
+        self.db.save_ticket(42, 100, "Player", 42)
+        self.db.close_ticket(42, transcript_file=str(transcript))
+        self.db.save_ticket(43, 100, "Player", 43)
+        self.db.close_ticket(43, transcript_file=str(transcript.with_name("missing.txt")))
+
+        snapshot = self.db.backup_db(rotate=True)
+        bundle, count, missing = create_support_backup(snapshot, self.db.transcripts_dir)
+        transcript.unlink()
+        self.assertEqual((count, missing), (1, [43]))
+        self.assertEqual(verify_support_backup(bundle), (1, [43]))
+        self.assertEqual(self.db.get_ticket_history()[1]["transcript_file"], str(transcript))
+
+    def test_mail_retry_is_saved_once(self):
+        delivery_id = "7a42c66f-2481-498c-ad3f-57b669cf09ae"
+        first = self.db.send_offline_mail("Steve", "Alex", "Привет 👋", delivery_id)
+        again = self.db.send_offline_mail("Steve", "Alex", "Привет 👋", delivery_id)
+        self.assertGreater(first, 0)
+        self.assertEqual(first, again)
+        self.assertEqual(self.db.count_unread_mail("Alex"), 1)
+        self.db.mark_mail_delivered("Другой игрок", [first])
+        self.assertEqual(self.db.count_unread_mail("Alex"), 1)
+        self.db.mark_mail_delivered("alex", [first])
+        self.assertEqual(self.db.count_unread_mail("Alex"), 0)
 
     def test_season3_archive_excludes_nov21_to_24(self):
         with self.db._get_connection() as conn:

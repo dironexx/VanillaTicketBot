@@ -303,7 +303,7 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
         name="Управление тикетами",
         value=(
             "• `!history` — Список всех активных тикетов\n"
-            "• `/user_tickets <ник/ID>` (`!тикеты_юзера`) — Все тикеты пользователя и их содержимое\n"
+            "• `/user_tickets <ник/ID>` — Приватный просмотр тикетов пользователя и их содержимого\n"
             "• `!ticketban @user [причина]` — Запретить создание тикетов\n"
             "• `!ticketunban @user` — Снять запрет на тикеты"
         ),
@@ -350,7 +350,9 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `/ticket_reply [add|list|remove|test]` — Автоответы в тикетах (точные и похожие фразы)\n"
             "• `/ticket_roles` — Просмотр всех ролей доступа и пинга в тикетах\n"
             "• `/giveaway` — GUI-конструктор создания и запуска розыгрышей\n"
-            "• `/top_reset` / `/rules_sync` — Закрытие сезона топа / синхронизация правил"
+            "• `/top_reset` / `/rules_sync` — Закрытие сезона топа / синхронизация правил\n"
+            "• `/top_remove` / `/top_restore` — Скрыть или вернуть игрока в топе сезона\n"
+            "• `/log_settings` — Включить или выключить категории журналов"
         ),
         inline=False,
     )
@@ -492,7 +494,7 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
             title="Персонал • Тикеты и поддержка",
             description=(
                 "• `!history` — Список всех активных тикетов\n"
-                "• `/user_tickets <ник/ID>` (`!тикеты_юзера`) — История обращений игрока\n"
+                "• `/user_tickets <ник/ID>` — Приватная история обращений игрока\n"
                 "• `!ticketban @user [причина]` / `!ticketunban @user` — ЧС тикетов\n"
                 "• `!ticket_ping_role` — Меню ролей пинга по темам тикетов\n"
                 "• `/ticket_reply` — Настройка автоответов в тикетах\n"

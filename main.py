@@ -14,7 +14,7 @@ from discord.ext import commands
 
 from config import Config, _resolve_token
 from database import DatabaseManager
-from cogs.tickets import InsideTicketView, TicketPanel
+from cogs.tickets import InsideTicketView, OpenTicketPanel, TicketPanel
 from cogs.verification import VerificationView
 from cleanup import cleanup_project_junk
 
@@ -224,6 +224,8 @@ class VanillaSupportBot(commands.Bot):
 
         super().__init__(
             command_prefix=Config.COMMAND_PREFIXES,
+            strip_after_prefix=True,
+            case_insensitive=True,
             intents=intents,
             help_command=None,
             proxy=Config.DISCORD_PROXY,
@@ -242,6 +244,7 @@ class VanillaSupportBot(commands.Bot):
 
         # Персистентные кнопки (тикеты + верификация)
         self.add_view(TicketPanel(self.db))
+        self.add_view(OpenTicketPanel(self.db))
         self.add_view(InsideTicketView(self.db))
         self.add_view(VerificationView())
 
@@ -353,27 +356,21 @@ async def main():
     if not acquire_process_lock():
         sys.exit(0)
 
-    # 1. Автоматическая очистка остаточного мусора из папки проекта
-    try:
-        await asyncio.to_thread(cleanup_project_junk, Path(__file__).resolve().parent)
-    except Exception as cl_err:
-        logger.debug("Ошибка автоочистки мусора: %s", cl_err)
-
     token = Config.DISCORD_TOKEN or _resolve_token()
     if not token:
         logger.critical("ОШИБКА: Токен Discord бота не обнаружен в .env или переменных окружения!")
         sys.exit(1)
 
     if Config.DISCORD_PROXY:
-        logger.info(f"Используется прокси для подключения к Discord: {Config.DISCORD_PROXY}")
+        logger.info("Для подключения к Discord настроен прокси.")
 
     bot = VanillaSupportBot()
 
-    # 2. Повторная проверка с передачей db_manager для восстановления повреждённых баз данных
+    # Восстанавливаем данные из повреждённых баз до их переноса в архив.
     try:
         await asyncio.to_thread(cleanup_project_junk, Path(__file__).resolve().parent, bot.db)
-    except Exception:
-        pass
+    except Exception as cl_err:
+        logger.warning("Ошибка автоочистки проекта: %s", cl_err)
     try:
         async with bot:
             await bot.start(token)

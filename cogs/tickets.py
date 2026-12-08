@@ -1,34 +1,34 @@
 import asyncio
+import json
 import logging
 import os
 import random
 import re
 import sqlite3
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Optional, TypeVar, Union
+from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
 
 import discord
 from discord import ui, app_commands
 from discord.ext import commands, tasks
 
 from config import Config
+from cogs.ticket_diagnostics import alert_ticket_issue
+from cogs.ticket_lifecycle import (
+    TicketChannel, async_db_call as _async_db_call, choose_topic_assignee, finalize_ticket_close,
+    is_sqlite_busy as _is_sqlite_busy, resolve_ticket_channel as _resolve_ticket_channel,
+)
 from database import DatabaseManager, MSK, get_msk_now
 from design import AG, Colors
 
 logger = logging.getLogger("VanillaBot.Tickets")
 
 T = TypeVar("T")
-TicketChannel = Union[discord.TextChannel, discord.Thread]
 
 SPEC_ROLE_NAMES = ("спек", "спектатор", "spectator", "наблюдатель", "спек тикеты", "тикет спек")
-
-
-def _is_sqlite_busy(err: BaseException) -> bool:
-    if not isinstance(err, sqlite3.OperationalError):
-        return False
-    msg = str(err).lower()
-    return "locked" in msg or "busy" in msg
 
 
 def _db_call(func: Callable[..., T], *args: Any, retries: int = 3, delay: float = 0.04, **kwargs: Any) -> T:
@@ -42,19 +42,6 @@ def _db_call(func: Callable[..., T], *args: Any, retries: int = 3, delay: float 
                 raise
             attempt += 1
             time.sleep(delay * attempt)
-
-
-async def _async_db_call(func: Callable[..., T], *args: Any, retries: int = 3, delay: float = 0.04, **kwargs: Any) -> T:
-    """Неблокирующий event loop вызов БД через to_thread с backoff при занятости SQLite WAL."""
-    attempt = 0
-    while True:
-        try:
-            return await asyncio.to_thread(func, *args, **kwargs)
-        except sqlite3.OperationalError as err:
-            if not _is_sqlite_busy(err) or attempt >= retries:
-                raise
-            attempt += 1
-            await asyncio.sleep(delay * attempt)
 
 
 async def _safe_defer(interaction: discord.Interaction, *, ephemeral: bool = True) -> bool:
@@ -303,72 +290,86 @@ def can_manage_ticket(ctx: commands.Context, db: DatabaseManager) -> bool:
 
 
 async def save_transcript_to_file(channel: TicketChannel) -> str:
-    file_time = get_msk_now().strftime("%Y%m%d_%H%M%S")
-    filename = os.path.join(Config.TRANSCRIPTS_DIR, f"{channel.name}_{file_time}.txt")
+    directory = Path(Config.TRANSCRIPTS_DIR)
+    filename = directory / f"ticket-{channel.id}.txt"
+    await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
 
-    lines = [
-        "==================================================",
-        f" ТРАНСКРИПТ ОБРАЩЕНИЯ: #{channel.name}",
-        f" Сервер: {channel.guild.name}",
-        f" Дата закрытия: {get_msk_now().strftime('%d.%m.%Y %H:%M:%S')} (МСК)",
-        "==================================================\n",
-    ]
+    header = (
+        "==================================================\n"
+        f" ТРАНСКРИПТ ОБРАЩЕНИЯ: #{channel.name}\n"
+        f" Сервер: {channel.guild.name}\n"
+        f" Дата закрытия: {get_msk_now().strftime('%d.%m.%Y %H:%M:%S')} (МСК)\n"
+        "==================================================\n\n"
+    )
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
+    tmp_path = Path(output.name)
+    try:
+        with output:
+            await asyncio.to_thread(output.write, header)
+            lines: list[str] = []
+            wrote_batch = False
+            async for msg in channel.history(limit=None, oldest_first=True):
+                msg_time = msg.created_at.astimezone(MSK).strftime("%d.%m %H:%M:%S")
+                if msg.author.bot and msg.embeds:
+                    for emb in msg.embeds:
+                        title = f" [{emb.title}]" if emb.title else ""
+                        lines.append(f"[{msg_time}] [СИСТЕМА/БОТ]{title}: {emb.description or ''}")
+                elif msg.author.bot:
+                    if msg.clean_content:
+                        lines.append(f"[{msg_time}] [БОТ] {msg.author.name}: {msg.clean_content}")
+                else:
+                    content = msg.clean_content or ""
+                    if msg.attachments:
+                        att_urls = " ".join(a.url for a in msg.attachments)
+                        content = f"{content} [Вложения: {att_urls}]".strip()
+                    if content:
+                        lines.append(f"[{msg_time}] {msg.author.name} ({msg.author.id}): {content}")
 
-    async for msg in channel.history(limit=None, oldest_first=True):
-        msg_time = msg.created_at.astimezone(MSK).strftime("%d.%m %H:%M:%S")
-        if msg.author.bot:
-            if msg.embeds:
-                for emb in msg.embeds:
-                    title = f" [{emb.title}]" if emb.title else ""
-                    desc = emb.description or ""
-                    lines.append(f"[{msg_time}] [СИСТЕМА/БОТ]{title}: {desc}")
-            elif msg.clean_content:
-                lines.append(f"[{msg_time}] [БОТ] {msg.author.name}: {msg.clean_content}")
-            continue
+                if len(lines) >= 64:
+                    await asyncio.to_thread(output.write, "\n".join(lines) + "\n")
+                    lines.clear()
+                    wrote_batch = True
 
-        content = msg.clean_content or ""
-        if msg.attachments:
-            att_urls = " ".join([a.url for a in msg.attachments])
-            content = f"{content} [Вложения: {att_urls}]".strip()
-
-        if content:
-            lines.append(f"[{msg_time}] {msg.author.name} ({msg.author.id}): {content}")
-
-    if len(lines) <= 5:
-        lines.append("[В диалоге не было сообщений]")
-
-    payload = "\n".join(lines)
-
-    def _write_transcript() -> None:
-        os.makedirs(Config.TRANSCRIPTS_DIR, exist_ok=True)
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(payload)
-
-    await asyncio.to_thread(_write_transcript)
-    return filename
+            if not lines and not wrote_batch:
+                lines.append("[В диалоге не было сообщений]")
+            if lines:
+                await asyncio.to_thread(output.write, "\n".join(lines) + "\n")
+            await asyncio.to_thread(output.flush)
+        await asyncio.to_thread(os.replace, tmp_path, filename)
+    finally:
+        try:
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+        except OSError as err:
+            logger.warning("Не удалось убрать временный файл транскрипта %s: %s", channel.id, err)
+    return str(filename)
 
 
 def format_transcript_inline(transcript_path: str, max_chars: int = 3400) -> tuple[str, bool]:
     """Читает транскрипт и возвращает компактный текст переписки для отображения прямо в Embed без .txt."""
-    if not transcript_path or not os.path.isfile(transcript_path):
+    if not transcript_path or max_chars <= 0:
         return "", False
+    parts: list[str] = []
+    remaining = max_chars
     try:
         with open(transcript_path, "r", encoding="utf-8") as f:
-            raw_lines = f.read().splitlines()
-    except OSError:
+            for _ in range(5):
+                next(f, None)
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line.strip():
+                    continue
+                line = re.sub(r"\s+\(\d{15,22}\):", ":", line).replace("```", "'''")
+                if parts:
+                    line = "\n" + line
+                parts.append(line[:remaining])
+                if len(line) > remaining:
+                    suffix = "\n... (полная версия в .txt ниже)"[:max_chars]
+                    preview = "".join(parts)[:max_chars - len(suffix)].rstrip()
+                    return preview + suffix, True
+                remaining -= len(line)
+    except (OSError, UnicodeError):
         return "", False
-
-    # Пропускаем шапку из 5 строк (разделители и метаданные)
-    body_lines = [ln for ln in raw_lines[5:] if ln.strip()]
-    if not body_lines:
-        return "", False
-
-    # Убираем длинные Discord ID в скобках для читаемости: "Nick (1234567890):" -> "Nick:"
-    cleaned_lines = [re.sub(r"\s+\(\d{15,22}\):", ":", ln) for ln in body_lines]
-    full_text = "\n".join(cleaned_lines).replace("```", "'''")
-    if len(full_text) <= max_chars:
-        return full_text, False
-    return full_text[: max_chars - 40].rstrip() + "\n... (полная версия в .txt ниже)", True
+    return "".join(parts), False
 
 
 # --- КАРТОЧКА НАРУШИТЕЛЯ (SUSPECT SUMMARY ДЛЯ ПЕРСОНАЛА) ---
@@ -515,12 +516,20 @@ async def close_ticket_process(
     channel: TicketChannel,
     closed_by_name: str,
     reason: str = "Не указана",
-):
+) -> Optional[str]:
+    """Закрывает тикет; при сбое возвращает причину для вызвавшего обработчика."""
     if channel.id in _CLOSING_CHANNELS:
-        return
+        return "Обращение уже закрывается."
     _CLOSING_CHANNELS.add(channel.id)
     try:
         user_id = await _async_db_call(db.get_ticket_user_id, channel.id)
+        if user_id is None:
+            return "Это обращение уже не активно."
+        if user_id in _CREATING_TICKETS:
+            return "Обращение ещё создаётся. Попробуйте закрыть его позже."
+
+        meta = await _async_db_call(db.get_ticket_meta, channel.id)
+        close_mode = await get_ticket_close_mode(db)
 
         saved_file: Optional[str] = None
         channel_already_deleted = False
@@ -530,7 +539,15 @@ async def close_ticket_process(
             channel_already_deleted = True
             logger.info("Канал тикета %s (%s) уже удален до сохранения транскрипта.", channel.name, channel.id)
         except Exception as e:
-            logger.error("Ошибка создания txt-транскрипта %s: %s", channel.name, e)
+            logger.error("Ошибка создания txt-транскрипта тикета %s: %s", channel.id, e)
+            return "Не удалось сохранить переписку. Обращение осталось открытым; попробуйте закрыть его позже."
+
+        error = await finalize_ticket_close(
+            db, channel, mode=close_mode, actor=closed_by_name, reason=reason,
+            transcript=saved_file, already_deleted=channel_already_deleted,
+        )
+        if error:
+            return error
 
         file_exists = bool(saved_file and await asyncio.to_thread(os.path.exists, saved_file))
         inline_text, is_truncated = (
@@ -557,7 +574,7 @@ async def close_ticket_process(
                     file_note = (
                         "Переписка приведена ниже."
                         if inline_text
-                        else "В этом обращении не было текстовых сообщений."
+                        else "Переписка недоступна."
                     )
                     embed = discord.Embed(
                         title=f"Обращение закрыто • #{channel.name}",
@@ -588,40 +605,7 @@ async def close_ticket_process(
             except Exception as e:
                 logger.warning("Ошибка отправки ЛС %s: %s", user_id, e)
 
-        # Закрываем ветку по настройке (archive = архивация + блокировка, delete = удаление)
-        close_mode = await get_ticket_close_mode(db)
-        deleted = channel_already_deleted
-        if not deleted:
-            if isinstance(channel, discord.Thread) and close_mode != "delete":
-                try:
-                    await channel.edit(
-                        archived=True,
-                        locked=True,
-                        reason=f"Тикет закрыт: {closed_by_name} ({reason})",
-                    )
-                    deleted = True
-                except discord.NotFound:
-                    deleted = True
-                except (discord.Forbidden, discord.HTTPException) as e:
-                    logger.warning("Не удалось заархивировать ветку %s, пробуем удалить: %s", channel.id, e)
-                    try:
-                        await channel.delete(reason=f"Тикет закрыт: {closed_by_name} ({reason})")
-                        deleted = True
-                    except Exception as del_err:
-                        logger.error("Ошибка удаления ветки тикета %s: %s", channel.id, del_err)
-            else:
-                try:
-                    await channel.delete(reason=f"Тикет закрыт: {closed_by_name} ({reason})")
-                    deleted = True
-                except discord.NotFound:
-                    deleted = True
-                except discord.Forbidden:
-                    logger.error("Нет прав (Forbidden) на удаление канала тикета %s", channel.id)
-                except Exception as e:
-                    logger.error("Ошибка удаления тикета %s: %s", channel.id, e)
-
         # Обновление live-карточки в канале логов тикетов (без расшифровки переписки)
-        meta = await _async_db_call(db.get_ticket_meta, channel.id)
         is_auto = "авто" in closed_by_name.lower()
         log_ch = await get_ticket_log_channel(bot, db)
         channel_display = f"`#{channel.name}`" if (close_mode == "delete" or not isinstance(channel, discord.Thread)) else channel.mention
@@ -667,8 +651,7 @@ async def close_ticket_process(
                 guild=channel.guild,
             )
 
-        if deleted:
-            await _async_db_call(db.close_ticket, channel.id, closed_by_name, reason, saved_file)
+        return None
     finally:
         _CLOSING_CHANNELS.discard(channel.id)
 
@@ -696,7 +679,9 @@ class CloseReasonModal(ui.Modal, title="Закрытие обращения"):
             return
 
         await _safe_send_interaction(interaction, "Закрываем обращение и сохраняем лог переписки...", ephemeral=True)
-        await close_ticket_process(interaction.client, self.db, interaction.channel, interaction.user.name, reason)
+        error = await close_ticket_process(interaction.client, self.db, interaction.channel, interaction.user.name, reason)
+        if error:
+            await _safe_send_interaction(interaction, error, ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error("Ошибка в модальном окне CloseReasonModal: %s", error, exc_info=error)
@@ -859,6 +844,7 @@ async def _check_user_can_create_ticket(
     guild: discord.Guild,
     user: discord.Member,
     db: DatabaseManager,
+    bot: Optional[commands.Bot] = None,
 ) -> Optional[str]:
     """Проверяет ЧС и наличие уже открытого тикета (заодно чистит удалённые каналы)."""
     bl_reason = await _async_db_call(db.is_ticket_blacklisted, user.id)
@@ -868,23 +854,26 @@ async def _check_user_can_create_ticket(
 
     if await _async_db_call(db.user_has_open_ticket, user.id):
         active_rows = await _async_db_call(db.get_all_active_tickets)
-        existing_channel: Optional[TicketChannel] = None
-        stale_channel_ids: list[int] = []
         for row in active_rows:
             row_ch_id, row_user_id = row[0], row[1]
             if row_user_id != user.id:
                 continue
-            ch = guild.get_channel_or_thread(row_ch_id)
-            if isinstance(ch, discord.TextChannel) or (isinstance(ch, discord.Thread) and not ch.archived):
-                existing_channel = ch
-            else:
-                stale_channel_ids.append(row_ch_id)
-
-        for stale_id in stale_channel_ids:
-            await _async_db_call(db.delete_ticket, stale_id)
-
-        if existing_channel is not None:
-            return f"У вас уже есть активное обращение: {existing_channel.mention}."
+            if row_ch_id in _CLOSING_CHANNELS:
+                return "Ваше обращение сейчас закрывается. Попробуйте позже."
+            try:
+                channel = await _resolve_ticket_channel(row_ch_id, bot=bot, guild=guild)
+            except discord.NotFound:
+                await _async_db_call(db.delete_ticket, row_ch_id)
+                continue
+            except (discord.HTTPException, discord.InvalidData) as err:
+                logger.warning("Не удалось проверить активное обращение %s: %s", row_ch_id, err)
+                return "Не удалось проверить ваше активное обращение. Попробуйте позже."
+            if isinstance(channel, discord.Thread) and channel.archived and channel.locked:
+                await _async_db_call(db.delete_ticket, row_ch_id)
+                continue
+            if channel is not None and channel.guild.id == guild.id:
+                return f"У вас уже есть активное обращение: {channel.mention}."
+            return "У вас уже есть активное обращение. Если оно недоступно, обратитесь к персоналу."
 
     return None
 
@@ -1155,9 +1144,18 @@ def pick_random_staff_for_ticket(
 async def _ensure_parent_allows_thread_messages(
     parent_channel: discord.TextChannel,
     guild: discord.Guild,
+    db: Optional[DatabaseManager] = None,
 ) -> None:
-    """Гарантирует права писать в ветках на канале поддержки и видимость всех веток для роли 1472586015259496519."""
-    if not guild.me or not parent_channel.permissions_for(guild.me).manage_roles:
+    """Настраивает права на родительском канале тикетов."""
+    if not guild.me:
+        return
+    is_panel_parent = parent_channel.id == Config.PANEL_CHANNEL_ID
+    if not parent_channel.permissions_for(guild.me).manage_roles:
+        if is_panel_parent:
+            creator = guild.get_role(Config.TICKET_SUPERVISOR_ROLE_ID)
+            perms = parent_channel.permissions_for(creator) if creator else None
+            if not perms or not (perms.view_channel and perms.manage_threads and perms.read_message_history):
+                await alert_ticket_issue(guild, db, f"creator-access:{parent_channel.id}", f"{parent_channel.mention}: роль создателя не видит все тикеты, а бот не может выставить права канала.")
         return
     try:
         ow = parent_channel.overwrites_for(guild.default_role)
@@ -1194,12 +1192,12 @@ async def _ensure_parent_allows_thread_messages(
                 pass
 
     sup_role_id = getattr(Config, "TICKET_SUPERVISOR_ROLE_ID", 0)
-    if sup_role_id:
+    if sup_role_id and is_panel_parent:
         sup_role = guild.get_role(sup_role_id)
         if sup_role:
             try:
                 s_ow = parent_channel.overwrites_for(sup_role)
-                if s_ow.manage_threads is not True or s_ow.view_channel is not True or s_ow.send_messages_in_threads is not True:
+                if s_ow.manage_threads is not True or s_ow.view_channel is not True or s_ow.read_message_history is not True or s_ow.send_messages_in_threads is not True:
                     s_ow.view_channel = True
                     s_ow.manage_threads = True
                     s_ow.send_messages_in_threads = True
@@ -1212,7 +1210,29 @@ async def _ensure_parent_allows_thread_messages(
                         reason="Доступ роли 1472586015259496519 ко всем веткам тикетов",
                     )
             except (discord.Forbidden, discord.HTTPException) as err:
-                logger.debug("Не удалось выдать доступ роли %s к веткам: %s", sup_role_id, err)
+                logger.warning("Не удалось выдать доступ роли %s к веткам: %s", sup_role_id, err)
+                await alert_ticket_issue(guild, db, f"creator-access:{parent_channel.id}", f"{parent_channel.mention}: не удалось дать роли создателя доступ к тикетам. Проверьте права бота и иерархию ролей.")
+        else:
+            await alert_ticket_issue(guild, db, "creator-role", f"Роль создателя `{sup_role_id}` не найдена. Проверьте `TICKET_SUPERVISOR_ROLE_ID`.")
+
+
+async def _cancel_ticket_creation(
+    thread: discord.Thread, db: DatabaseManager, error: Exception | str
+) -> tuple[None, str]:
+    logger.warning("Не удалось завершить создание тикета %s: %s", thread.id, error)
+    try:
+        await thread.delete(reason="Не удалось завершить создание обращения")
+    except discord.NotFound:
+        pass
+    except discord.HTTPException as err:
+        logger.error("Не удалось удалить незавершённую ветку %s: %s", thread.id, err)
+        return None, "Не удалось завершить создание обращения. Сообщите об этом персоналу сервера."
+
+    try:
+        await _async_db_call(db.delete_ticket, thread.id)
+    except sqlite3.Error as err:
+        logger.error("Не удалось убрать запись о незавершённой ветке %s: %s", thread.id, err)
+    return None, "Не удалось создать обращение. Попробуйте снова позже."
 
 
 async def create_ticket_channel(
@@ -1230,21 +1250,22 @@ async def create_ticket_channel(
         return None, "Ваше обращение уже создается, пожалуйста подождите пару секунд..."
     _CREATING_TICKETS.add(user.id)
     try:
-        block_msg = await _check_user_can_create_ticket(guild, user, db)
+        block_msg = await _check_user_can_create_ticket(guild, user, db, bot)
         if block_msg:
             return None, block_msg
 
+        raw_topics = await _async_db_call(db.get_setting, _topics_key(guild.id))
+        topic_meta = _topic_menu(raw_topics).get(topic_key, TICKET_TOPICS["help"])
+        assigned_role_id = topic_meta.get("role_id", 0)
         spec_role = await get_or_create_spec_role(guild, db)
         open_counts = await _async_db_call(db.get_staff_open_ticket_counts)
         picked_mod, picked_spec = pick_random_staff_for_ticket(
             guild, spec_role, user.id, open_counts=open_counts
         )
-
-        mentions_list = [user.mention]
-        if picked_mod:
-            mentions_list.append(picked_mod.mention)
-        if picked_spec:
-            mentions_list.append(picked_spec.mention)
+        if assigned_role_id:
+            picked_mod = choose_topic_assignee(guild.get_role(assigned_role_id), user.id, open_counts)
+            if picked_mod == picked_spec:
+                picked_spec = None
 
         parent_channel: Optional[discord.TextChannel] = None
         if getattr(Config, "PANEL_CHANNEL_ID", 0):
@@ -1254,20 +1275,21 @@ async def create_ticket_channel(
         if not parent_channel and isinstance(fallback_channel, discord.TextChannel):
             parent_channel = fallback_channel
         if not parent_channel:
+            await alert_ticket_issue(guild, db, "thread-parent-missing", "Не найден текстовый канал для создания тикетов. Проверьте `PANEL_CHANNEL_ID` в `/healthcheck`.")
             return None, "Не найден канал поддержки (`PANEL_CHANNEL_ID`) для создания ветки тикета."
 
-        await _ensure_parent_allows_thread_messages(parent_channel, guild)
+        await _ensure_parent_allows_thread_messages(parent_channel, guild, db)
 
-        topic_meta = TICKET_TOPICS.get(topic_key, TICKET_TOPICS["help"])
-        topic_label = topic_override_label or topic_meta["label"]
+        default_label = TICKET_TOPICS.get(topic_key, {}).get("label")
+        topic_label = (topic_override_label or default_label) if topic_meta["label"] == default_label else topic_meta["label"]
         short_topic = TOPIC_SHORT_NAMES.get(topic_key, "обращение")
-        hints_block = "\n".join(f"• {h}" for h in topic_meta["hints"])
+        hints_block = "\n".join(f"• {h}" for h in topic_meta.get("hints", ()))
 
-        async with _TICKET_CREATE_LOCK:
-            ticket_num = await _async_db_call(db.get_next_ticket_number)
-            thread_name = f"тикет-{ticket_num:03d} • {short_topic}"
-
-            try:
+        ticket_thread = None
+        try:
+            async with _TICKET_CREATE_LOCK:
+                ticket_num = await _async_db_call(db.get_next_ticket_number)
+                thread_name = f"тикет-{ticket_num:03d} • {short_topic}"
                 ticket_thread = await parent_channel.create_thread(
                     name=thread_name[:100],
                     type=discord.ChannelType.private_thread,
@@ -1275,51 +1297,71 @@ async def create_ticket_channel(
                     invitable=False,
                     reason=f"Тикет #{ticket_num:03d} ({topic_label}) от {user.name}",
                 )
-            except discord.HTTPException as err:
-                logger.error("Не удалось создать ветку тикета в Discord: %s (код %s)", err, getattr(err, "code", None))
-                return None, "Ошибка Discord при создании ветки тикета. Проверьте права бота на приватные ветки."
-
-            await _async_db_call(db.save_ticket, ticket_thread.id, user.id, user.name, ticket_num)
+                await _async_db_call(db.save_ticket, ticket_thread.id, user.id, user.name, ticket_num)
+        except discord.HTTPException as err:
+            logger.error("Не удалось создать ветку тикета в Discord: %s (код %s)", err, getattr(err, "code", None))
+            await alert_ticket_issue(guild, db, f"thread-create:{parent_channel.id}", f"{parent_channel.mention}: Discord не создал приватную ветку (HTTP {err.status}). Проверьте права на ветки в `/healthcheck`.")
+            return None, "Ошибка Discord при создании ветки тикета. Проверьте права бота на приватные ветки."
+        except sqlite3.Error as err:
+            if ticket_thread is not None:
+                return await _cancel_ticket_creation(ticket_thread, db, err)
+            logger.error("Не удалось зарезервировать номер тикета: %s", err)
+            return None, "Не удалось создать обращение. Попробуйте снова позже."
 
         form_summary = (
             "\n".join(f"**{k}:** {(v or '—')[:180]}" for k, v in form_answers)[:1024]
             if form_answers
             else None
         )
-        await _async_db_call(
-            db.update_ticket_meta,
-            ticket_thread.id,
-            topic=topic_label,
-            assigned_mod_id=picked_mod.id if picked_mod else None,
-            assigned_spec_id=picked_spec.id if picked_spec else None,
-            form_summary=form_summary,
-            sla_stage=0,
-            staff_replied=0,
-        )
+        try:
+            await _ensure_member_can_write_in_ticket(user, guild, db)
+            user_perms = parent_channel.permissions_for(user)
+            if not user_perms.view_channel:
+                await alert_ticket_issue(guild, db, f"author-view:{parent_channel.id}", f"{parent_channel.mention}: автор не видит родительский канал. Проверьте право «Смотреть канал» у роли игроков.")
+                return await _cancel_ticket_creation(ticket_thread, db, "Автору не виден канал поддержки")
+            if not user_perms.send_messages_in_threads:
+                if not guild.me or not parent_channel.permissions_for(guild.me).manage_roles:
+                    await alert_ticket_issue(guild, db, f"author-write:{parent_channel.id}", f"{parent_channel.mention}: автору нельзя писать в ветках, а бот не может настроить права канала.")
+                    return await _cancel_ticket_creation(ticket_thread, db, "Автору нельзя писать в ветке")
+                u_ow = parent_channel.overwrites_for(user)
+                u_ow.send_messages_in_threads = True
+                u_ow.read_message_history = True
+                u_ow.attach_files = True
+                u_ow.embed_links = True
+                await parent_channel.set_permissions(
+                    user,
+                    overwrite=u_ow,
+                    reason="Персональное разрешение писать в своей ветке тикета",
+                )
 
-        for member_to_add in (user, picked_mod, picked_spec):
-            if member_to_add is not None:
+            added_staff_ids = set()
+            for member_to_add in (picked_mod, picked_spec):
+                if member_to_add is None:
+                    continue
                 try:
                     await ticket_thread.add_user(member_to_add)
                 except discord.HTTPException as add_err:
-                    logger.debug("Не удалось добавить %s в ветку %s: %s", member_to_add.id, ticket_thread.id, add_err)
+                    logger.warning("Не удалось добавить %s в ветку %s: %s", member_to_add.id, ticket_thread.id, add_err)
+                    await alert_ticket_issue(guild, db, f"thread-add:{parent_channel.id}", f"{parent_channel.mention}: Discord не добавил участника тикета (HTTP {add_err.status}). Проверьте доступ игрока к родителю и управление ветками у бота.")
+                else:
+                    added_staff_ids.add(member_to_add.id)
+            if picked_mod and picked_mod.id not in added_staff_ids:
+                picked_mod = None
+            if picked_spec and picked_spec.id not in added_staff_ids:
+                picked_spec = None
 
-        await _ensure_member_can_write_in_ticket(user, guild, db)
-        if guild.me and parent_channel.permissions_for(guild.me).manage_roles:
-            if not parent_channel.permissions_for(user).send_messages_in_threads:
-                try:
-                    u_ow = parent_channel.overwrites_for(user)
-                    u_ow.send_messages_in_threads = True
-                    u_ow.read_message_history = True
-                    u_ow.attach_files = True
-                    u_ow.embed_links = True
-                    await parent_channel.set_permissions(
-                        user,
-                        overwrite=u_ow,
-                        reason="Персональное разрешение писать в своей ветке тикета",
-                    )
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
+            await _async_db_call(
+                db.update_ticket_meta,
+                ticket_thread.id,
+                topic=topic_label,
+                assigned_mod_id=picked_mod.id if picked_mod else None,
+                assigned_spec_id=picked_spec.id if picked_spec else None,
+                form_summary=form_summary,
+                sla_stage=0,
+                staff_replied=0,
+            )
+        except (discord.HTTPException, sqlite3.Error) as err:
+            return await _cancel_ticket_creation(ticket_thread, db, err)
 
         desc = f"Здравствуйте, **{user.display_name}**! Ваше обращение принято в работу."
         if not form_answers:
@@ -1345,13 +1387,37 @@ async def create_ticket_channel(
         embed.set_footer(text="Vanilla Land • Поддержка | Управление: !add, !remove, !rename, !transfer, !close")
 
         try:
-            starter_msg = await ticket_thread.send(content=" ".join(mentions_list), embed=embed, view=InsideTicketView(db))
-            try:
-                await starter_msg.pin(reason="Закрепление анкеты обращения")
-            except discord.HTTPException:
-                pass
+            starter_msg = await ticket_thread.send(embed=embed, view=InsideTicketView(db), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as err:
-            logger.warning("Не удалось отправить стартовое сообщение в %s: %s", ticket_thread.id, err)
+            return await _cancel_ticket_creation(ticket_thread, db, err)
+        try:
+            await ticket_thread.add_user(user)
+        except discord.HTTPException as err:
+            await alert_ticket_issue(guild, db, f"thread-add:{parent_channel.id}", f"{parent_channel.mention}: Discord не добавил автора в приватную ветку (HTTP {err.status}). Проверьте доступ к родительскому каналу и права бота.")
+            return await _cancel_ticket_creation(ticket_thread, db, err)
+        if parent_channel.id != Config.PANEL_CHANNEL_ID and guild.me is not None:
+            creator_role = guild.get_role(Config.TICKET_SUPERVISOR_ROLE_ID)
+            if creator_role:
+                already_added = {m.id for m in (user, picked_mod, picked_spec) if m is not None}
+                for member in creator_role.members:
+                    if member.bot or member.id in already_added:
+                        continue
+                    try:
+                        await ticket_thread.add_user(member)
+                    except discord.HTTPException as err:
+                        await alert_ticket_issue(guild, db, f"creator-access:{parent_channel.id}", f"{parent_channel.mention}: не удалось добавить создателя в тикет (HTTP {err.status}). Проверьте доступ к родительскому каналу.")
+        try:
+            invited = [m for m in (user, picked_mod, picked_spec) if m is not None]
+            await ticket_thread.send(
+                " ".join(m.mention for m in invited),
+                allowed_mentions=discord.AllowedMentions(users=invited, roles=False, everyone=False, replied_user=False),
+            )
+        except discord.HTTPException as err:
+            logger.warning("Не удалось отправить пинг в тикет %s: %s", ticket_thread.id, err)
+        try:
+            await starter_msg.pin(reason="Закрепление анкеты обращения")
+        except discord.HTTPException:
+            pass
 
         if bot is not None:
             log_ch = await get_ticket_log_channel(bot, db)
@@ -1371,7 +1437,7 @@ async def create_ticket_channel(
                 try:
                     log_msg = await log_ch.send(embed=live_embed)
                     await _async_db_call(db.update_ticket_meta, ticket_thread.id, log_message_id=log_msg.id)
-                except discord.HTTPException as log_err:
+                except (discord.HTTPException, sqlite3.Error) as log_err:
                     logger.warning("Не удалось отправить live-карточку тикета в %s: %s", log_ch.id, log_err)
 
         return ticket_thread, f"Обращение создано: {ticket_thread.mention}"
@@ -1864,8 +1930,138 @@ def build_ticket_modal(
     return TechTicketModal(db, fallback_channel)
 
 
+def _topic_menu(raw: Optional[str]) -> dict:
+    stored = json.loads(raw) if raw else {}
+    overrides = stored.get("topics", {})
+    topics = {key: {**meta, **overrides.get(key, {})} for key, meta in TICKET_TOPICS.items()}
+    topics.update({key: meta for key, meta in overrides.items() if key not in topics})
+    order = dict.fromkeys([*stored.get("order", []), *topics])
+    return {key: topics[key] for key in order if key in topics}
+
+
+def _topics_key(guild_id: int) -> str:
+    return f"ticket_topics:{guild_id}"
+
+
+async def _open_ticket_topic(interaction: discord.Interaction, db: DatabaseManager, fallback, topic_key: str):
+    raw = await _async_db_call(db.get_setting, _topics_key(interaction.guild_id))
+    meta = _topic_menu(raw).get(topic_key)
+    if meta is None:
+        return await _safe_send_interaction(interaction, "Тема не найдена. Откройте меню ещё раз.")
+    if meta.get("questions"):
+        modal = ConfiguredTicketModal(db, fallback, topic_key, meta)
+    else:
+        modal = build_ticket_modal(topic_key, db, fallback)
+        if meta["label"] != TICKET_TOPICS[topic_key]["label"]:
+            modal.title = meta["label"]
+    await _safe_send_modal(interaction, modal)
+
+
+class ConfiguredTicketModal(ui.Modal):
+    def __init__(self, db, fallback, key, meta):
+        super().__init__(title=meta["label"][:45])
+        self.db, self.fallback, self.key, self.meta = db, fallback, key, meta
+        self.add_item(ui.TextDisplay("Не указывайте пароли, токены и другие секреты."))
+        self.fields = []
+        for question in meta.get("questions") or meta["hints"][:4]:
+            field = ui.TextInput(style=discord.TextStyle.paragraph, max_length=1000)
+            self.fields.append((question, field))
+            self.add_item(ui.Label(text=question, component=field))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return await _safe_send_interaction(interaction, "Команда доступна только на сервере.")
+        if not await _safe_defer(interaction):
+            return
+        _, result = await create_ticket_channel(
+            interaction.guild, interaction.user, self.db, self.fallback, self.key,
+            form_answers=[(question, field.value) for question, field in self.fields],
+            topic_override_label=self.meta["label"], bot=interaction.client,
+        )
+        await _safe_send_interaction(interaction, result)
+
+
+_topic_edit_lock = asyncio.Lock()
+
+
+class TicketTopicDraft(ui.View):
+    def __init__(self, interaction, db, original, saved):
+        super().__init__(timeout=180)
+        self.author_id = interaction.user.id
+        self.guild_id = interaction.guild_id
+        self.db, self.original, self.saved = db, original, saved
+
+    @ui.button(label="Сохранить изменения", style=discord.ButtonStyle.success)
+    async def apply(self, interaction: discord.Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id or not interaction.permissions.administrator:
+            return await _safe_send_interaction(interaction, "Доступно только администратору, который открыл редактор.")
+        async with _topic_edit_lock:
+            setting = _topics_key(self.guild_id)
+            if await _async_db_call(self.db.get_setting, setting) != self.original:
+                return await _safe_send_interaction(interaction, "Темы изменились. Откройте редактор заново.")
+            await _async_db_call(self.db.set_setting, setting, self.saved)
+        self.stop()
+        await interaction.response.edit_message(content="Сохранено. Новые обращения используют обновлённые темы.", embed=None, view=None)
+
+
+class EditTicketTopicModal(ui.Modal, title="Редактор темы тикета"):
+    def __init__(self, db, key, raw, topics):
+        super().__init__()
+        self.db, self.key, self.raw, self.topics = db, key, raw, topics
+        meta = topics.get(key, {})
+        self.title_input = ui.TextInput(label="Название темы", default=meta.get("label"), max_length=45)
+        self.questions = ui.TextInput(label="Вопросы (по одному на строку, до 4)", style=discord.TextStyle.paragraph,
+                                      default="\n".join(meta.get("questions", [])), max_length=400, required=False)
+        position = list(topics).index(key) + 1 if key in topics else len(topics) + 1
+        self.position = ui.TextInput(label="Позиция в меню", default=str(position), max_length=2)
+        self.role = ui.TextInput(label="ID роли персонала (0 — стандартно)", default=str(meta.get("role_id", 0)), max_length=20)
+        for field in (self.title_input, self.questions, self.position, self.role):
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild or not interaction.permissions.administrator:
+            return await _safe_send_interaction(interaction, "Редактор доступен только администратору.")
+        title = self.title_input.value.strip()
+        questions = [line.strip() for line in self.questions.value.splitlines() if line.strip()]
+        if not title or len(questions) > 4 or any(len(question) > 45 for question in questions):
+            return await _safe_send_interaction(interaction, "Укажите название и не более 4 вопросов по 45 символов.")
+        if self.key not in TICKET_TOPICS and not questions:
+            return await _safe_send_interaction(interaction, "Для новой темы нужен хотя бы один вопрос.")
+        if not self.position.value.isascii() or not self.position.value.isdigit() or not self.role.value.isascii() or not self.role.value.isdigit():
+            return await _safe_send_interaction(interaction, "Позиция и ID роли должны быть числами.")
+        order = [key for key in self.topics if key != self.key]
+        position = int(self.position.value)
+        role_id = int(self.role.value)
+        role = interaction.guild.get_role(role_id) if role_id else None
+        if not 1 <= position <= len(order) + 1 or (role_id and (role is None or role.is_default())):
+            return await _safe_send_interaction(interaction, "Проверьте позицию и укажите реальную роль персонала (не @everyone).")
+        order.insert(position - 1, self.key)
+        saved = json.loads(self.raw) if self.raw else {}
+        saved["order"] = order
+        saved.setdefault("topics", {})[self.key] = {"label": title, "questions": questions, "role_id": role_id}
+        if self.key not in TICKET_TOPICS:
+            saved["topics"][self.key]["desc"] = "Обращение в поддержку"
+        description = "\n".join(f"• {line}" for line in questions) or "Используются стандартные вопросы темы."
+        embed = discord.Embed(title=f"Предпросмотр • {title}", description=description, color=Colors.BLUE)
+        embed.add_field(name="Позиция", value=str(position))
+        embed.add_field(name="Назначение", value=role.mention if role else "Стандартное")
+        await _safe_send_interaction(interaction, embed=embed, view=TicketTopicDraft(interaction, self.db, self.raw, json.dumps(saved, ensure_ascii=False)))
+
+
+class TicketTopicEditor(ui.View):
+    def __init__(self, author_id, db, key, raw, topics):
+        super().__init__(timeout=120)
+        self.author_id, self.db, self.key, self.raw, self.topics = author_id, db, key, raw, topics
+
+    @ui.button(label="Редактировать тему", style=discord.ButtonStyle.primary)
+    async def open_editor(self, interaction: discord.Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id or not interaction.permissions.administrator:
+            return await _safe_send_interaction(interaction, "Редактор доступен только администратору, который его открыл.")
+        await _safe_send_modal(interaction, EditTicketTopicModal(self.db, self.key, self.raw, self.topics))
+
+
 class TicketTopicSelect(ui.Select):
-    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
+    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel], topics: Optional[dict] = None):
         options = [
             discord.SelectOption(
                 label=meta["label"],
@@ -1873,7 +2069,7 @@ class TicketTopicSelect(ui.Select):
                 description=meta["desc"],
                 emoji=meta.get("emoji"),
             )
-            for key, meta in TICKET_TOPICS.items()
+            for key, meta in (topics or TICKET_TOPICS).items()
         ]
         super().__init__(placeholder="Выберите тему обращения...", min_values=1, max_values=1, options=options)
         self.db = db
@@ -1886,14 +2082,13 @@ class TicketTopicSelect(ui.Select):
             return await _safe_send_interaction(interaction, "Команда доступна только на сервере.", ephemeral=True)
 
         topic_key = self.values[0]
-        modal = build_ticket_modal(topic_key, self.db, self.fallback_channel)
-        await _safe_send_modal(interaction, modal)
+        await _open_ticket_topic(interaction, self.db, self.fallback_channel, topic_key)
 
 
 class TicketTopicView(ui.View):
-    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel]):
+    def __init__(self, db: DatabaseManager, fallback_channel: Optional[discord.TextChannel], topics: Optional[dict] = None):
         super().__init__(timeout=120)
-        self.add_item(TicketTopicSelect(db, fallback_channel))
+        self.add_item(TicketTopicSelect(db, fallback_channel, topics))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
         logger.error("Ошибка в TicketTopicView (%s): %s", getattr(item, "custom_id", item), error, exc_info=error)
@@ -1930,8 +2125,21 @@ class TicketPanel(ui.View):
 
         topic_key = select.values[0]
         fallback = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
-        modal = build_ticket_modal(topic_key, self.db, fallback)
-        await _safe_send_modal(interaction, modal)
+        await _open_ticket_topic(interaction, self.db, fallback, topic_key)
+
+
+class OpenTicketPanel(ui.View):
+    def __init__(self, db: DatabaseManager):
+        super().__init__(timeout=None)
+        self.db = db
+
+    @ui.button(label="Создать обращение", style=discord.ButtonStyle.primary, custom_id="persistent_ticket_open_menu")
+    async def open_menu(self, interaction: discord.Interaction, button: ui.Button):
+        if not interaction.guild or not await _safe_defer(interaction):
+            return
+        raw = await _async_db_call(self.db.get_setting, _topics_key(interaction.guild_id))
+        fallback = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
+        await _safe_send_interaction(interaction, "Выберите тему обращения:", view=TicketTopicView(self.db, fallback, _topic_menu(raw)))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
         logger.error("Ошибка в TicketPanel (%s): %s", getattr(item, "custom_id", item), error, exc_info=error)
@@ -2014,7 +2222,7 @@ async def _load_ticket_transcript_pages(
 ) -> tuple[list[str], Optional[str]]:
     """Загружает содержимое тикета (из .txt файла или живого канала) и возвращает (страницы, путь_к_файлу)."""
     t_path = ticket.get("transcript_file")
-    if t_path and await asyncio.to_thread(os.path.isfile, t_path):
+    if ticket.get("status") != "open" and t_path and await asyncio.to_thread(os.path.isfile, t_path):
         if str(t_path).lower().endswith(".txt"):
             def _read_txt() -> str:
                 with open(t_path, "r", encoding="utf-8", errors="replace") as f:
@@ -2037,8 +2245,12 @@ async def _load_ticket_transcript_pages(
     # Если тикет открыт в Discord — читаем последние сообщения прямо из канала
     ch_id = ticket.get("dc_channel_id")
     if guild and ch_id:
-        ch = guild.get_channel(int(ch_id))
-        if isinstance(ch, discord.TextChannel):
+        try:
+            ch = await _resolve_ticket_channel(int(ch_id), guild=guild)
+        except (discord.HTTPException, discord.InvalidData) as err:
+            logger.debug("Не удалось найти канал обращения %s: %s", ch_id, err)
+            ch = None
+        if ch is not None:
             live_lines: list[str] = []
             try:
                 msgs = [m async for m in ch.history(limit=30, oldest_first=False)]
@@ -2418,7 +2630,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                 if getattr(Config, "PANEL_CHANNEL_ID", 0):
                     p_ch = guild.get_channel(Config.PANEL_CHANNEL_ID)
                     if isinstance(p_ch, discord.TextChannel):
-                        await _ensure_parent_allows_thread_messages(p_ch, guild)
+                        await _ensure_parent_allows_thread_messages(p_ch, guild, self.db)
             except Exception as e:
                 logger.debug("Ошибка авто-инициализации в %s: %s", guild.name, e)
 
@@ -2433,8 +2645,11 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             try:
                 if await _async_db_call(self.db.is_ticket_channel, message.channel.id):
                     await message.delete()
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException, sqlite3.Error):
-                pass
+            except discord.Forbidden:
+                parent_id = message.channel.parent_id
+                await alert_ticket_issue(message.guild, self.db, f"thread-system-message:{parent_id}", f"<#{parent_id}>: Discord не позволяет удалить уведомление о составе ветки. Проверьте право «Управлять сообщениями».")
+            except (discord.HTTPException, sqlite3.Error) as err:
+                logger.debug("Не удалось убрать системное уведомление в тикете %s: %s", message.channel.id, err)
             return
 
         if message.author.bot or not message.guild or not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
@@ -2496,24 +2711,19 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
         for row in tickets:
             ch_id, user_id, user_name, last_act_str, created = row
+            if ch_id in _CLOSING_CHANNELS:
+                continue
             try:
-                channel = self.bot.get_channel(ch_id)
+                try:
+                    channel = await _resolve_ticket_channel(ch_id, bot=self.bot)
+                except discord.NotFound:
+                    await _async_db_call(self.db.delete_ticket, ch_id)
+                    continue
+                except discord.HTTPException:
+                    continue
                 if channel is None:
-                    for g in self.bot.guilds:
-                        channel = g.get_channel_or_thread(ch_id)
-                        if channel is not None:
-                            break
-                if channel is None:
-                    try:
-                        channel = await self.bot.fetch_channel(ch_id)
-                    except discord.NotFound:
-                        await _async_db_call(self.db.delete_ticket, ch_id)
-                        continue
-                    except discord.HTTPException:
-                        continue
-                if not isinstance(channel, (discord.TextChannel, discord.Thread)) or (
-                    isinstance(channel, discord.Thread) and channel.archived
-                ):
+                    continue
+                if isinstance(channel, discord.Thread) and channel.archived and channel.locked:
                     await _async_db_call(self.db.delete_ticket, ch_id)
                     continue
 
@@ -2521,14 +2731,6 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                 if target_time_str:
                     last_act = datetime.strptime(target_time_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
                     if now - last_act > timeout:
-                        try:
-                            await channel.send(f"Обращение закрывается из-за неактивности более {Config.AUTO_CLOSE_HOURS}ч.")
-                        except discord.NotFound:
-                            await _async_db_call(self.db.delete_ticket, ch_id)
-                            continue
-                        except discord.HTTPException as send_err:
-                            logger.warning("Не удалось отправить предупреждение об авто-закрытии в %s: %s", ch_id, send_err)
-
                         await close_ticket_process(
                             self.bot,
                             self.db,
@@ -2713,12 +2915,13 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         if self.db.is_ticket_channel(ctx.channel.id):
             return await ctx.send("Вы уже находитесь внутри обращения.", ephemeral=True)
 
-        block_msg = await _check_user_can_create_ticket(ctx.guild, ctx.author, self.db)
+        block_msg = await _check_user_can_create_ticket(ctx.guild, ctx.author, self.db, self.bot)
         if block_msg:
             return await ctx.send(block_msg, ephemeral=True)
 
         fallback = ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None
-        view = TicketTopicView(self.db, fallback)
+        topics = _topic_menu(await _async_db_call(self.db.get_setting, _topics_key(ctx.guild.id)))
+        view = TicketTopicView(self.db, fallback, topics)
         await ctx.send("Выберите тему обращения из списка ниже:", view=view, ephemeral=True)
 
     # --- ЗАКРЫТИЕ ТИКЕТА ---
@@ -2744,7 +2947,11 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         except discord.HTTPException:
             pass
         if isinstance(ctx.channel, (discord.TextChannel, discord.Thread)):
-            await close_ticket_process(self.bot, self.db, ctx.channel, ctx.author.name, actual_reason)
+            error = await close_ticket_process(self.bot, self.db, ctx.channel, ctx.author.name, actual_reason)
+            if error and ctx.interaction:
+                await _safe_send_interaction(ctx.interaction, error, ephemeral=True)
+            elif error:
+                await ctx.send(error)
 
     # --- ДОБАВИТЬ УЧАСТНИКА В ТИКЕТ (МОЖЕТ И АВТОР ТИКЕТА) ---
     @commands.hybrid_command(name="add", aliases=["добавить"], description="Добавить пользователя в текущий тикет")
@@ -2760,7 +2967,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             try:
                 await ctx.channel.add_user(member)
                 await _ensure_member_can_write_in_ticket(member, ctx.guild, self.db)
-                await ctx.send(f"Пользователь {member.mention} добавлен в обращение.")
+                await ctx.send(member.mention, allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False, replied_user=False))
                 await send_ticket_log(
                     self.bot,
                     self.db,
@@ -2774,6 +2981,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                     guild=ctx.guild,
                 )
             except discord.Forbidden:
+                await alert_ticket_issue(ctx.guild, self.db, f"thread-add:{ctx.channel.parent_id}", f"<#{ctx.channel.parent_id}>: Discord запретил добавление в ветку тикета. Проверьте управление ветками и видимость родительского канала.")
                 await ctx.send("Недостаточно прав для добавления участника в эту ветку.", ephemeral=True)
             except discord.HTTPException as err:
                 logger.warning("Ошибка добавления участника в ветку %s: %s", ctx.channel.id, err)
@@ -2944,11 +3152,25 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             footer_icon=guild_icon,
             thumbnail=guild_icon,
         )
-        await ctx.send(embed=embed, view=TicketPanel(self.db))
+        await ctx.send(embed=embed, view=OpenTicketPanel(self.db))
         try:
             await ctx.message.delete()
         except Exception:
             pass
+
+    @commands.hybrid_command(name="ticket_topics", aliases=["темы_тикетов"], description="Настроить формы, порядок и ответственных тем тикетов")
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
+    async def ticket_topics_cmd(self, ctx: commands.Context, key: Optional[str] = None):
+        raw = await _async_db_call(self.db.get_setting, _topics_key(ctx.guild.id))
+        topics = _topic_menu(raw)
+        if key is None:
+            lines = [f"{idx}. `{code}` — {meta['label']}" for idx, (code, meta) in enumerate(topics.items(), 1)]
+            lines.append("Редактирование или создание: `/ticket_topics key:код_темы`.")
+            return await ctx.send("\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", key) or (key not in topics and len(topics) >= 25):
+            return await ctx.send("Код темы: латинские буквы, цифры, дефис или подчёркивание (до 24 символов). Максимум 25 тем.", ephemeral=True)
+        await ctx.send(f"Редактор темы `{key}`.", view=TicketTopicEditor(ctx.author.id, self.db, key, raw, topics), ephemeral=True)
 
     # --- НАСТРОЙКА И СИНХРОНИЗАЦИЯ РОЛИ СПЕКА ---
     @commands.hybrid_command(
@@ -3108,15 +3330,18 @@ class TicketsCog(commands.Cog, name="Тикеты"):
         description="Показать историю последних обращений (тикет, пользователь, статус, дата)",
     )
     async def ticket_history_cmd(self, ctx: commands.Context, limit: int = 10):
+        interaction = ctx.interaction
+        if interaction is None:
+            return await ctx.send("История обращений доступна через `/ticket_history`.")
         if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
-        if ctx.interaction:
-            await ctx.defer(ephemeral=True)
+            return await _safe_send_interaction(interaction, "Эта команда доступна только персоналу сервера.")
+        if not await _safe_defer(interaction):
+            return
 
         limit = max(1, min(limit, 25))
         history = await _async_db_call(self.db.get_ticket_history, limit)
         if not history:
-            return await ctx.send("История обращений в базе данных пуста.", ephemeral=True)
+            return await _safe_send_interaction(interaction, "История обращений в базе данных пуста.")
 
         lines = []
         for h in history:
@@ -3139,7 +3364,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             color=Colors.BLUE,
             footer=f"Vanilla Land • Показано {len(history)} последних тикетов",
         )
-        await ctx.send(embed=embed, ephemeral=True)
+        await _safe_send_interaction(interaction, embed=embed)
 
     @commands.hybrid_command(
         name="user_tickets",
@@ -3148,14 +3373,17 @@ class TicketsCog(commands.Cog, name="Тикеты"):
     )
     @app_commands.describe(user="Discord @упоминание, ID или юзернейм пользователя")
     async def user_tickets_cmd(self, ctx: commands.Context, *, user: str):
+        interaction = ctx.interaction
+        if interaction is None:
+            return await ctx.send("История пользователя доступна через `/user_tickets`.")
         if not is_mod_or_admin(ctx):
-            return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
-        if ctx.interaction:
-            await ctx.defer(ephemeral=True)
+            return await _safe_send_interaction(interaction, "Эта команда доступна только персоналу сервера.")
+        if not await _safe_defer(interaction):
+            return
 
         raw = (user or "").strip()
         if not raw:
-            return await ctx.send("Укажите `@упоминание`, Discord ID или юзернейм пользователя.", ephemeral=True)
+            return await _safe_send_interaction(interaction, "Укажите `@упоминание`, Discord ID или юзернейм пользователя.")
 
         clean_id = raw.strip("<@!>").strip()
         target_id: Optional[int] = None
@@ -3199,7 +3427,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             tickets = []
 
         if not tickets:
-            return await ctx.send(f"У пользователя `{raw}` не найдено ни одного обращения в базе.", ephemeral=True)
+            return await _safe_send_interaction(interaction, f"У пользователя `{raw}` не найдено ни одного обращения в базе.")
 
         if not target_id and tickets[0].get("user_id"):
             target_id = tickets[0]["user_id"]
@@ -3207,7 +3435,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
             target_label = tickets[0]["user_name"]
 
         view = UserTicketsView(tickets, target_label, target_id, ctx.guild)
-        await ctx.send(embed=view.build_embed(), view=view, ephemeral=True)
+        await _safe_send_interaction(interaction, embed=view.build_embed(), view=view)
 
     @commands.command(
         name="ticket_set_counter",

@@ -596,19 +596,15 @@ implements CommandExecutor {
                     String[] textParts = new String[args.length - 2];
                     System.arraycopy(args, 2, textParts, 0, textParts.length);
                     String text = String.join(" ", textParts);
-                    String payload = String.format(Locale.US,
-                        "{\"type\":\"send_mail\",\"sender\":\"%s\",\"recipient\":\"%s\",\"text\":\"%s\"}",
-                        VanillaBridge.escapeJson(player.getName()),
-                        VanillaBridge.escapeJson(recipient),
-                        VanillaBridge.escapeJson(text)
-                    );
-                    if (this.bridgeClient != null && this.bridgeClient.isConnected()) {
-                        this.bridgeClient.send(payload);
-                        player.sendMessage(MiniMessage.miniMessage().deserialize(
-                            "<green>✔ Письмо отправлено игроку <white>" + MiniMessage.miniMessage().escapeTags(recipient) + "</white>!</green>"
-                        ));
+                    if (text.isBlank() || text.length() > 1000) {
+                        player.sendMessage("§cПисьмо должно содержать от 1 до 1000 символов.");
+                        return true;
+                    }
+                    var mail = new BridgePackets.OutgoingMail(player.getName(), recipient, text);
+                    if (this.bridgeClient != null && this.bridgeClient.sendMail(mail)) {
+                        player.sendMessage("§eПисьмо в очереди. Подтвердим, когда бот его сохранит (до 30 минут).");
                     } else {
-                        player.sendMessage(MiniMessage.miniMessage().deserialize("<red>Ошибка: мост с ботом временно недоступен.</red>"));
+                        player.sendMessage("§cМост не принял письмо: очередь заполнена или мост выключен.");
                     }
                     return true;
                 }
@@ -636,12 +632,12 @@ implements CommandExecutor {
                 this.getLogger().warning("[VanillaBridge] Ошибка обновления кэша топа: " + throwable.getMessage());
             }
         }, 300L, 12000L);
-        this.getLogger().info("VanillaBridge 1.4 успешно включен!");
+        this.getLogger().info("VanillaBridge " + this.getPluginMeta().getVersion() + " успешно включен!");
     }
 
     public void sendServerStats() {
         try {
-            if (this.bridgeClient != null && this.bridgeClient.isConnected()) {
+            if (this.bridgeClient != null) {
                 int online = Bukkit.getOnlinePlayers().size();
                 int max = Bukkit.getMaxPlayers();
                 double tps = UniversalScheduler.getTpsSafely();
@@ -651,18 +647,9 @@ implements CommandExecutor {
                 long maxMem = Runtime.getRuntime().maxMemory();
                 long usedMb = (totalMem - freeMem) / 0x100000L;
                 long maxMb = maxMem / 0x100000L;
-                StringBuilder playersJson = new StringBuilder("[");
-                boolean first = true;
-                for (Player p : Bukkit.getOnlinePlayers()) {
-                    if (!first) {
-                        playersJson.append(",");
-                    }
-                    playersJson.append("\"").append(VanillaBridge.escapeJson(p.getName())).append("\"");
-                    first = false;
-                }
-                playersJson.append("]");
-                String payload = String.format(Locale.US, "{\"type\":\"stats\",\"online\":%d,\"max\":%d,\"tps\":%.2f,\"mspt\":%.2f,\"mem_used\":%d,\"mem_max\":%d,\"players\":%s}", online, max, tps, mspt, usedMb, maxMb, playersJson.toString());
-                this.bridgeClient.send(payload);
+                List<String> players = Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
+                var stats = new BridgePackets.Stats(online, max, tps, mspt, usedMb, maxMb, players, this.bridgeClient.queuedPackets());
+                this.bridgeClient.send(BridgePackets.encode(stats));
             }
         } catch (Throwable t) {
             this.getLogger().warning("[VanillaBridge] Ошибка отправки метрик stats: " + t.getMessage());
@@ -688,7 +675,7 @@ implements CommandExecutor {
             this.bridgeClient.disconnect();
         }
         this.hasSentStartup.set(false);
-        this.getLogger().info("VanillaBridge 1.4 \u0432\u044b\u043a\u043b\u044e\u0447\u0435\u043d.");
+        this.getLogger().info("VanillaBridge " + this.getPluginMeta().getVersion() + " выключен.");
     }
 
     public void cleanupPlayer(UUID uuid) {
@@ -706,7 +693,7 @@ implements CommandExecutor {
             } else {
                 this.bridgeClient.send("{\"type\":\"bridge_reconnect\",\"uptime_ms\":" + uptimeMs + "}");
             }
-            this.sendServerStats();
+            UniversalScheduler.runGlobal(this, this::sendServerStats);
         }
     }
 
@@ -877,7 +864,6 @@ implements CommandExecutor {
     }
 
     public void handleIncomingMessage(String rawJson) {
-        Component prefixComponent;
         String type = this.extractField(rawJson, "type");
         if ("dm".equalsIgnoreCase(type)) {
             String target = this.extractField(rawJson, "target");
@@ -943,15 +929,7 @@ implements CommandExecutor {
             return;
         }
         if ("mail_inbox".equalsIgnoreCase(type)) {
-            String target = this.extractField(rawJson, "player");
-            Player p = Bukkit.getPlayerExact(target);
-            if (p != null && p.isOnline()) {
-                p.sendMessage(MiniMessage.miniMessage().deserialize("<gradient:#ff7a00:#ffae19><bold>Ваши письма:</bold></gradient>"));
-                p.sendMessage(MiniMessage.miniMessage().deserialize("<gray>Письма прочитаны и продублированы вам в ЛС Discord.</gray>"));
-                try {
-                    p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 1.0f, 1.5f);
-                } catch (Exception ignored) {}
-            }
+            BridgeMail.deliverInbox(this, BridgePackets.Inbox.parse(rawJson));
             return;
         }
         if ("query_world".equalsIgnoreCase(type)) {
@@ -1744,7 +1722,8 @@ implements CommandExecutor {
         boolean connected = this.bridgeClient != null && this.bridgeClient.isConnected();
         String status = connected ? "\u00a7a\u041f\u043e\u0434\u043a\u043b\u044e\u0447\u0435\u043d \u043a \u0431\u043e\u0442\u0443" : "\u00a7c\u041e\u0442\u043a\u043b\u044e\u0447\u0435\u043d \u043e\u0442 \u0431\u043e\u0442\u0430";
         sender.sendMessage("\u00a76[VanillaBridge] \u00a7f\u0421\u0442\u0430\u0442\u0443\u0441 \u043c\u043e\u0441\u0442\u0430: " + status);
-        sender.sendMessage("\u00a77URL: " + this.getConfig().getString("bridge.ws-url"));
+        if (this.bridgeClient != null) sender.sendMessage(this.bridgeClient.statusDetails());
+        sender.sendMessage("\u00a77URL: " + BridgeClient.routeLabel(this.getConfig().getString("bridge.ws-url", "")));
         sender.sendMessage("\u00a7e\u041a\u043e\u043c\u0430\u043d\u0434\u044b \u0434\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0438 \u0438 \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u044f:");
         sender.sendMessage("\u00a7f  /bridge test \u00a77\u2014 \u041f\u043e\u043b\u043d\u0430\u044f \u0434\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 \u0441\u0435\u0442\u0438 (DNS, Cloudflare WSS, HTTP /health)");
         sender.sendMessage("\u00a7f  /bridge reload \u00a77\u2014 \u0410\u0432\u0442\u043e\u043c\u0430\u0442\u0438\u0447\u0435\u0441\u043a\u043e\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u043f\u0430\u0440\u0430\u043c\u0435\u0442\u0440\u043e\u0432 config.yml \u0438 \u0440\u0435\u043a\u043e\u043d\u043d\u0435\u043a\u0442");

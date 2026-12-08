@@ -8,11 +8,13 @@ from config import Config
 from database import DatabaseManager
 from design import AG, Colors
 from cogs.tickets import get_spec_role, get_or_create_spec_role, sync_spec_role_to_tickets
+from cogs.ticket_diagnostics import alert_ticket_issue, role_issue
+from cogs.action_confirmation import confirm_action
 
 logger = logging.getLogger("VanillaBot.Verification")
 
 
-def get_verified_role(guild: discord.Guild, db: Optional[DatabaseManager] = None) -> Optional[discord.Role]:
+def get_verified_role(guild: discord.Guild, db: Optional[DatabaseManager] = None, *, remember: bool = True) -> Optional[discord.Role]:
     """Возвращает роль верифицированного участника: база данных -> Config -> поиск по имени"""
     if not guild:
         return None
@@ -29,7 +31,7 @@ def get_verified_role(guild: discord.Guild, db: Optional[DatabaseManager] = None
     for role in guild.roles:
         name_lower = role.name.lower().strip()
         if name_lower in ("верифицированный", "верифицирован", "проверен", "проверенный", "verified", "игрок", "участник"):
-            if db:
+            if db and remember:
                 db.set_setting("verified_role_id", str(role.id))
             return role
     return None
@@ -189,7 +191,7 @@ async def setup_unverified_channel_permissions(guild: discord.Guild, unverified_
 MUTE_ROLE_NAMES = ("мут", "мьют", "muted", "mute", "заглушен", "ограниченный")
 
 
-def get_mute_role(guild: discord.Guild, db: Optional[DatabaseManager] = None) -> Optional[discord.Role]:
+def get_mute_role(guild: discord.Guild, db: Optional[DatabaseManager] = None, *, remember: bool = True) -> Optional[discord.Role]:
     """Возвращает роль мута: база данных -> Config -> поиск по имени"""
     if not guild:
         return None
@@ -206,7 +208,7 @@ def get_mute_role(guild: discord.Guild, db: Optional[DatabaseManager] = None) ->
     for role in guild.roles:
         name_lower = role.name.lower().strip()
         if name_lower in MUTE_ROLE_NAMES:
-            if db:
+            if db and remember:
                 db.set_setting("mute_role_id", str(role.id))
             return role
     return None
@@ -268,6 +270,7 @@ async def grant_verified_role(member: discord.Member, guild: discord.Guild, db: 
     unverified_role = get_unverified_role(guild, db)
 
     if not verified_role:
+        await alert_ticket_issue(guild, db, "verify-role-missing", "Верификация: роль игрока не найдена. Проверьте настройку роли в Discord.")
         msg = "Роль верифицированного участника не найдена на сервере. Обратитесь к администрации."
         if interaction.response.is_done():
             return await interaction.followup.send(msg, ephemeral=True)
@@ -279,15 +282,13 @@ async def grant_verified_role(member: discord.Member, guild: discord.Guild, db: 
             return await interaction.followup.send(msg, ephemeral=True)
         return await interaction.response.send_message(msg, ephemeral=True)
 
-    if guild.me.top_role <= verified_role:
+    issue = role_issue(guild, verified_role) or (role_issue(guild, unverified_role) if unverified_role else None)
+    if issue:
         logger.error(
-            f"Ошибка верификации: роль бота ({guild.me.top_role.name}) находится ниже роли "
-            f"верификации ({verified_role.name}) в настройках Discord!"
+            "Ошибка верификации на сервере %s: %s", guild.id, issue
         )
-        msg = (
-            "Ошибка прав доступа: роль бота в настройках сервера (Настройки сервера -> Роли) "
-            f"должна находиться **выше** роли «{verified_role.name}». Обратитесь к администрации."
-        )
+        await alert_ticket_issue(guild, db, "verify-role-permission", f"Верификация: {issue}. Проверьте роли игрока и новичка.")
+        msg = "Бот не может изменить роли для верификации. Обратитесь к администрации."
         if interaction.response.is_done():
             return await interaction.followup.send(msg, ephemeral=True)
         return await interaction.response.send_message(msg, ephemeral=True)
@@ -311,6 +312,7 @@ async def grant_verified_role(member: discord.Member, guild: discord.Guild, db: 
             await interaction.response.send_message(success_msg, ephemeral=True)
         logger.info(f"Верификация успешно пройдена: {member} ({member.id})")
     except discord.Forbidden:
+        await alert_ticket_issue(guild, db, "verify-role-forbidden", "Верификация: Discord запретил менять роли участника. Проверьте права бота и иерархию ролей.")
         fail_msg = "У бота нет прав управлять этой ролью (роль бота должна быть выше в списке ролей Discord)."
         if interaction.response.is_done():
             await interaction.followup.send(fail_msg, ephemeral=True)
@@ -628,13 +630,39 @@ class VerificationCog(commands.Cog, name="Верификация"):
     @commands.has_permissions(administrator=True)
     async def sync_roles_cmd(self, ctx: commands.Context):
         if ctx.interaction:
-            await ctx.defer()
+            await ctx.defer(ephemeral=True)
 
         guild = ctx.guild
         if not guild:
             return await ctx.send("Команда доступна только на сервере.", ephemeral=True)
 
         db = self.db or getattr(self.bot, "db", None)
+        current_unverified = next((role for role in guild.roles if role.name.strip().lower() in ("неверифицирован", "неверифицированный")), None)
+        old_roles = [role for role in guild.roles if is_bad_unverified_role(role) and role != current_unverified]
+        verified_role = get_verified_role(guild, db, remember=False)
+        mute_role = get_mute_role(guild, db, remember=False)
+
+        def pending_members():
+            targets = {member.id for role in old_roles for member in role.members}
+            for member in guild.members:
+                if member.bot:
+                    continue
+                if verified_role not in member.roles and current_unverified not in member.roles:
+                    targets.add(member.id)
+                elif db and mute_role and mute_role not in member.roles and db.is_user_muted(member.id, guild.id):
+                    targets.add(member.id)
+            return targets
+
+        targets = await asyncio.to_thread(pending_members)
+        summary = (
+            f"Синхронизировать роли для **{len(targets)}** участников и проверить права **{len(guild.channels)}** каналов? "
+            f"Старых ролей к удалению: **{len(old_roles)}**."
+        )
+        if not await confirm_action(ctx, summary, lambda interaction: interaction.permissions.administrator):
+            return
+        if targets != await asyncio.to_thread(pending_members):
+            return await ctx.send("Состав участников изменился. Повторите команду для нового предпросмотра.", ephemeral=True)
+
         unverified_role = await get_or_create_unverified_role(guild, db)
         verified_role = get_verified_role(guild, db)
         mute_role = get_mute_role(guild, db)
@@ -662,7 +690,7 @@ class VerificationCog(commands.Cog, name="Верификация"):
         skipped = 0
 
         for member in guild.members:
-            if member.bot:
+            if member.bot or member.id not in targets:
                 continue
 
             # 1. Восстановление мута

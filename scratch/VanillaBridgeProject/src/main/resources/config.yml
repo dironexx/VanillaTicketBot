@@ -10,6 +10,20 @@ server-id: "main"
 # ------------------------------------------------------------------------------
 # Подключение к Discord боту с автоматическим обходом блокировок РКН (WSS 443)
 # ------------------------------------------------------------------------------
+audit:
+  # Префиксы команд из целых слов. Остальные команды не отправляются в этот журнал.
+  dangerous-commands:
+    - "irp restore"
+    - "inventoryrollbackplus restore"
+    - "co rollback"
+    - "co rb"
+    - "co restore"
+    - "co rs"
+    - "coreprotect rollback"
+    - "coreprotect rb"
+    - "coreprotect restore"
+    - "coreprotect rs"
+
 bridge:
   # Включение подключения к мосту (true - включено, false - выключено)
   enabled: true

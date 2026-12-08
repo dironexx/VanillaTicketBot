@@ -13,6 +13,7 @@ from config import Config
 from database import DatabaseManager
 from design import AG, Colors, send_punishment_log
 from cogs.verification import get_mute_role, get_all_mute_roles, sync_mute_role_channel
+from cogs.action_confirmation import confirm_action
 
 logger = logging.getLogger("VanillaBot.Moderation")
 
@@ -98,6 +99,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
     def __init__(self, bot: commands.Bot, db: DatabaseManager):
         self.bot = bot
         self.db = db
+        self._mute_retry_after: dict[tuple[int, int], float] = {}
         self.auto_unpunish_loop.start()
         self.db_maintenance_loop.start()
 
@@ -111,8 +113,14 @@ class ModerationCog(commands.Cog, name="Модерация"):
         try:
             now_ts = time.time()
             expired_mutes = await asyncio.to_thread(self.db.get_expired_mutes, now_ts)
+            self._mute_retry_after = {
+                key: deadline for key, deadline in self._mute_retry_after.items() if deadline > now_ts
+            }
 
             for user_id, guild_id, _reason in expired_mutes:
+                mute_key = (user_id, guild_id)
+                if mute_key in self._mute_retry_after:
+                    continue
                 guild = self.bot.get_guild(guild_id)
                 if not guild:
                     await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
@@ -137,6 +145,8 @@ class ModerationCog(commands.Cog, name="Модерация"):
                         logger.info(f"Авто-размут: {member} ({user_id})")
                     except discord.Forbidden as e:
                         logger.error(f"Нет прав снять роль мута с {user_id}: {e}")
+                        self._mute_retry_after[mute_key] = now_ts + 300
+                        should_delete = False
                     except discord.HTTPException as e:
                         logger.warning(f"Временный сбой авто-размута {user_id}, повторим позже: {e}")
                         should_delete = False
@@ -144,8 +154,10 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 if member.is_timed_out():
                     try:
                         await member.timeout(None, reason="Время мута истекло")
-                    except discord.HTTPException:
-                        pass
+                    except discord.HTTPException as e:
+                        logger.warning("Не удалось снять таймаут с %s: %s", user_id, e)
+                        self._mute_retry_after[mute_key] = now_ts + 300
+                        should_delete = False
 
                 if should_delete:
                     await asyncio.to_thread(self.db.delete_mute, user_id, guild_id)
@@ -588,11 +600,15 @@ class ModerationCog(commands.Cog, name="Модерация"):
             return await ctx.send("Эта команда доступна только персоналу сервера.", ephemeral=True)
 
         actual_reason = reason or "Экстренная блокировка"
+        targets = [ch for ch in ctx.guild.text_channels if ch.permissions_for(ctx.guild.default_role).send_messages]
+        if not targets:
+            return await ctx.send("Нет доступных для блокировки каналов.", ephemeral=True)
+        if not await confirm_action(ctx, f"Запретить запись для @everyone в **{len(targets)}** каналах?", is_mod_or_admin):
+            return
         msg = await ctx.send("Блокировка каналов...")
-        self.db.clear_locked_channels(ctx.guild.id)
         locked_count = 0
 
-        for ch in ctx.guild.text_channels:
+        for ch in targets:
             perms = ch.permissions_for(ctx.guild.default_role)
             # Блокируем только те каналы, где @everyone реально мог писать
             if perms.send_messages:
@@ -628,11 +644,15 @@ class ModerationCog(commands.Cog, name="Модерация"):
         if not ctx.guild:
             return await ctx.send("Команда доступна только на сервере.", ephemeral=True)
 
-        msg = await ctx.send("Восстановление доступа к каналам...")
         locked_ids = self.db.get_locked_channels(ctx.guild.id)
 
         if not locked_ids:
-            return await msg.edit(content="Нет каналов, заблокированных через команду `!lockall`.")
+            return await ctx.send("Нет каналов, заблокированных через команду `!lockall`.", ephemeral=True)
+        if not await confirm_action(ctx, f"Восстановить запись в **{len(locked_ids)}** каналах из списка блокировки?", is_mod_or_admin):
+            return
+        if set(locked_ids) != set(self.db.get_locked_channels(ctx.guild.id)):
+            return await ctx.send("Список блокировок изменился. Вызовите команду снова.", ephemeral=True)
+        msg = await ctx.send("Восстановление доступа к каналам...")
 
         unlocked_count = 0
         for ch_id in locked_ids:
@@ -858,6 +878,9 @@ class ModerationCog(commands.Cog, name="Модерация"):
         if not mute_roles:
             return await ctx.send("Роль мута не найдена. Привяжите её через `!set_mute_role @роль`.", ephemeral=True)
 
+        channels = [ch for ch in ctx.guild.channels if isinstance(ch, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.CategoryChannel))]
+        if not await confirm_action(ctx, f"Проверить права **{len(mute_roles)}** ролей мута в **{len(channels)}** каналах и категориях? Тикеты исключены из изменений.", lambda interaction: interaction.permissions.administrator):
+            return
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
         else:
@@ -875,7 +898,7 @@ class ModerationCog(commands.Cog, name="Модерация"):
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
-            for ch in ctx.guild.channels:
+            for ch in channels:
                 if await sync_mute_role_channel(ch, mute_role, self.db):
                     updated_channels += 1
 

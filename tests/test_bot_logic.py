@@ -11,6 +11,30 @@ from cogs.security import AltActionView, check_ip_intel
 
 
 class BridgeLogicTests(unittest.TestCase):
+    def test_mspt_alert_requires_sustained_degradation(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import bridge
+
+        async def scenario():
+            channel = Mock(spec=discord.TextChannel, send=AsyncMock())
+            fake = SimpleNamespace(
+                bot=Mock(get_channel=Mock(return_value=channel)), _socket_stats={},
+                mc_online=0, had_explicit_server_stop=False, last_tps_alert_time=0,
+                _last_performance_sample=0, _degraded_samples=0, _degraded_since=None,
+            )
+            fake._recompute_stats = BridgeCog._recompute_stats.__get__(fake)
+            with patch.object(bridge.time, "time") as clock:
+                for index, mspt in enumerate((65, 20, 55, 55, 62)):
+                    clock.return_value = 1_000 + 5 * index
+                    await BridgeCog.handle_minecraft_packet(fake, {"type": "stats", "tps": 20, "mspt": mspt})
+                    if index < 4:
+                        channel.send.assert_not_awaited()
+            channel.send.assert_awaited_once()
+            self.assertIn("62.0", channel.send.call_args.kwargs["embed"].description)
+
+        asyncio.run(scenario())
+
     def test_multi_server_stats_aggregate(self):
         fake = SimpleNamespace(
             _socket_stats={},
@@ -318,7 +342,7 @@ class BridgeLogicTests(unittest.TestCase):
 
         # Проверяем /setup_channels embed
         fake.db = SimpleNamespace(get_setting=lambda k: "123456" if k == "events_channel_id" else None)
-        ch_emb = BridgeCog._build_setup_channels_embed(fake, SimpleNamespace(icon=None))
+        ch_emb = BridgeCog._build_setup_channels_embed(fake, SimpleNamespace(id=1, icon=None, me=None))
         self.assertIn("Настройка каналов бота", ch_emb.title)
         self.assertTrue(any("123456" in f.value for f in ch_emb.fields))
 
@@ -663,6 +687,528 @@ class BridgeLogicTests(unittest.TestCase):
             self.assertIn("создатель или персонал", ctx3.send.call_args.args[0])
 
         asyncio.run(_run())
+
+
+class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ticket_parent_gives_the_creator_role_private_thread_access(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        role = object()
+        guild = SimpleNamespace(id=2, me=object(), default_role=object(), get_role=Mock(return_value=role))
+        parent = Mock(spec=discord.TextChannel, id=5, set_permissions=AsyncMock())
+        parent.permissions_for.return_value = discord.Permissions(manage_roles=True)
+        parent.overwrites_for.side_effect = lambda _: discord.PermissionOverwrite()
+        with (
+            patch.object(tickets.Config, "PANEL_CHANNEL_ID", 5),
+            patch.object(tickets.Config, "VERIFIED_ROLE_ID", 0),
+            patch.object(tickets.Config, "TICKET_SUPERVISOR_ROLE_ID", 1472586015259496519),
+        ):
+            await tickets._ensure_parent_allows_thread_messages(parent, guild)
+        guild.get_role.assert_called_once_with(1472586015259496519)
+        applied = parent.set_permissions.await_args
+        self.assertIs(applied.args[0], role)
+        self.assertTrue(applied.kwargs["overwrite"].manage_threads)
+        self.assertTrue(applied.kwargs["overwrite"].view_channel)
+        self.assertTrue(applied.kwargs["overwrite"].read_message_history)
+
+    async def test_custom_topics_keep_order_and_build_valid_form(self):
+        import json
+        from cogs import tickets
+
+        raw = json.dumps({"order": ["store", "tech"], "topics": {
+            "store": {"label": "Магазин", "desc": "Вопрос о магазине", "questions": ["Что случилось?"], "role_id": 50},
+            "tech": {"label": "Техподдержка", "role_id": 51},
+        }})
+        topics = tickets._topic_menu(raw)
+        self.assertEqual(list(topics)[:2], ["store", "tech"])
+        self.assertIn("help", topics)
+        self.assertEqual(topics["store"]["role_id"], 50)
+        form = tickets.ConfiguredTicketModal(None, None, "store", topics["store"])
+        self.assertEqual(len(form.to_components()), 2)
+        editor = tickets.EditTicketTopicModal(None, "store", raw, topics)
+        self.assertEqual(len(editor.to_components()), 4)
+
+    async def test_alerts_are_deduplicated_in_the_configured_channel(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import ticket_diagnostics
+
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock())
+        guild = Mock(id=7, get_channel=Mock(return_value=channel))
+        db = Mock(get_setting=Mock(return_value="1550423651122155571"))
+        with patch.dict(ticket_diagnostics._alert_until, clear=True):
+            await ticket_diagnostics.alert_ticket_issue(guild, db, "thread-add", "нет прав")
+            await ticket_diagnostics.alert_ticket_issue(guild, db, "thread-add", "нет прав")
+            await ticket_diagnostics.alert_ticket_issue(guild, db, "role", "роль не найдена")
+        guild.get_channel.assert_called_with(1550423651122155571)
+        self.assertEqual(channel.send.await_count, 2)
+        self.assertFalse(channel.send.call_args.kwargs["allowed_mentions"].everyone)
+
+    async def test_bulk_confirmation_rejects_other_user(self):
+        from unittest.mock import AsyncMock
+        from cogs.action_confirmation import ActionConfirmation
+
+        view = ActionConfirmation(99, lambda interaction: True)
+        response = SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock())
+        other = SimpleNamespace(user=SimpleNamespace(id=55), response=response)
+        author = SimpleNamespace(user=SimpleNamespace(id=99), response=response)
+        self.assertFalse(await view.interaction_check(other))
+        response.send_message.assert_awaited_once()
+        self.assertTrue(await view.interaction_check(author))
+        await view.approve.callback(author)
+        self.assertIs(view.decision, True)
+
+    async def test_history_commands_keep_responses_private(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        db = Mock()
+        db.get_ticket_history.return_value = [{"ticket_num": 1}]
+        db.get_user_tickets.return_value = [{"ticket_num": 1, "user_id": 20, "status": "closed"}]
+        guild = Mock(get_member=Mock(return_value=SimpleNamespace(name="Игрок")))
+        cog = SimpleNamespace(db=db)
+        for command, kwargs in (
+            (tickets.TicketsCog.ticket_history_cmd, {}),
+            (tickets.TicketsCog.user_tickets_cmd, {"user": "20"}),
+        ):
+            with self.subTest(command=command.name):
+                ctx = SimpleNamespace(interaction=None, send=AsyncMock())
+                await command.callback(cog, ctx, **kwargs)
+                self.assertIn(f"/{command.name}", ctx.send.call_args.args[0])
+                self.assertNotIn("embed", ctx.send.call_args.kwargs)
+
+        db.get_ticket_history.assert_not_called()
+        db.get_user_tickets.assert_not_called()
+        for command, kwargs in (
+            (tickets.TicketsCog.ticket_history_cmd, {}),
+            (tickets.TicketsCog.user_tickets_cmd, {"user": "20"}),
+        ):
+            with self.subTest(command=command.name), patch.object(tickets, "is_mod_or_admin", return_value=True):
+                response = SimpleNamespace(is_done=Mock(side_effect=[False, True]), defer=AsyncMock())
+                followup = SimpleNamespace(send=AsyncMock())
+                interaction = SimpleNamespace(response=response, followup=followup)
+                ctx = SimpleNamespace(guild=guild, interaction=interaction, send=AsyncMock())
+                await command.callback(cog, ctx, **kwargs)
+                response.defer.assert_awaited_once_with(ephemeral=True)
+                self.assertIs(followup.send.call_args.kwargs["ephemeral"], True)
+                self.assertIn("embed", followup.send.call_args.kwargs)
+                ctx.send.assert_not_awaited()
+
+    async def test_close_failures_do_not_publish_success(self):
+        import discord
+        import sqlite3
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        for stage in ("file", "path", "discord", "commit"):
+            with self.subTest(stage=stage):
+                mode = "archive" if stage == "discord" else "delete"
+                db = Mock(get_ticket_user_id=Mock(return_value=10), get_setting=Mock(return_value=mode))
+                db.get_ticket_meta.return_value = None
+                if stage == "path":
+                    db.save_ticket_transcript.side_effect = sqlite3.OperationalError("disk I/O error")
+                if stage == "commit":
+                    db.close_ticket.side_effect = sqlite3.OperationalError("disk I/O error")
+                bot = Mock()
+                forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions")
+                thread = Mock(spec=discord.Thread, id=11)
+                discord_error = forbidden if stage == "discord" else None
+                thread.edit = AsyncMock(side_effect=discord_error)
+                thread.delete = AsyncMock(side_effect=discord_error)
+                save_error = OSError("disk full") if stage == "file" else None
+                with (
+                    patch.object(tickets, "save_transcript_to_file", return_value="ticket-11.txt", side_effect=save_error),
+                    patch.object(tickets, "send_ticket_log") as send_log,
+                    self.assertLogs(tickets.logger, level="ERROR"),
+                ):
+                    error = await tickets.close_ticket_process(bot, db, thread, "staff")
+                self.assertIsNotNone(error)
+                bot.get_user.assert_not_called()
+                send_log.assert_not_awaited()
+                if stage != "commit":
+                    db.close_ticket.assert_not_called()
+                if stage in ("file", "path"):
+                    thread.delete.assert_not_awaited()
+                if stage in ("discord", "commit"):
+                    db.save_ticket_transcript.assert_called_once_with(11, "ticket-11.txt")
+                    thread.delete.assert_awaited_once()
+                if stage == "discord":
+                    thread.edit.assert_awaited_once()
+
+    async def test_close_saves_before_deleting_and_notifies_after_commit(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        calls = Mock()
+        db = Mock(get_ticket_user_id=Mock(return_value=10), get_setting=Mock(return_value="delete"))
+        db.get_ticket_meta.return_value = None
+        thread = Mock(spec=discord.Thread, id=11)
+        thread.name = "тикет-011"
+        thread.guild = Mock(icon=None, get_member=Mock(return_value=None))
+        thread.delete = AsyncMock()
+        user = SimpleNamespace(send=AsyncMock())
+        bot = Mock(get_user=Mock(return_value=user))
+        calls.attach_mock(db.save_ticket_transcript, "save_path")
+        calls.attach_mock(thread.delete, "discord_delete")
+        calls.attach_mock(db.close_ticket, "commit_close")
+        calls.attach_mock(user.send, "dm_author")
+        with (
+            patch.object(tickets, "save_transcript_to_file", return_value="ticket-11.txt"),
+            patch.object(tickets, "get_ticket_log_channel", return_value=None),
+            patch.object(tickets, "send_ticket_log") as send_log,
+        ):
+            calls.attach_mock(send_log, "log_close")
+            self.assertIsNone(await tickets.close_ticket_process(bot, db, thread, "staff"))
+        self.assertEqual(
+            [call[0] for call in calls.mock_calls],
+            ["save_path", "discord_delete", "commit_close", "dm_author", "log_close"],
+        )
+
+    async def test_ticket_lookup_distinguishes_cache_miss_from_deleted_channel(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock
+        from cogs import tickets
+
+        user = SimpleNamespace(id=20)
+        guild = Mock(id=2, get_channel_or_thread=Mock(return_value=None))
+        thread = Mock(spec=discord.Thread, guild=guild, archived=True, locked=False, mention="<#30>")
+        unavailable = discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), "")
+        deleted = discord.NotFound(SimpleNamespace(status=404, reason="Not found"), "")
+        for error in (None, unavailable, deleted):
+            with self.subTest(error=error):
+                db = Mock(
+                    is_ticket_blacklisted=Mock(return_value=None),
+                    user_has_open_ticket=Mock(return_value=True),
+                    get_all_active_tickets=Mock(return_value=[(30, user.id)]),
+                )
+                bot = Mock(get_channel=Mock(return_value=None))
+                bot.fetch_channel = AsyncMock(return_value=thread, side_effect=error)
+                if error is unavailable:
+                    with self.assertLogs(tickets.logger, level="WARNING"):
+                        result = await tickets._check_user_can_create_ticket(guild, user, db, bot)
+                else:
+                    result = await tickets._check_user_can_create_ticket(guild, user, db, bot)
+                bot.fetch_channel.assert_awaited_once_with(30)
+                if error is deleted:
+                    self.assertIsNone(result)
+                    db.delete_ticket.assert_called_once_with(30)
+                else:
+                    self.assertIsNotNone(result)
+                    db.delete_ticket.assert_not_called()
+                if error is None:
+                    self.assertIn("<#30>", result)
+
+    async def test_ticket_creation_compensates_db_or_author_membership_failure(self):
+        import discord
+        import sqlite3
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions")
+        guild = SimpleNamespace(id=2, icon=None, me=None)
+        user = SimpleNamespace(id=20, name="Player", display_name="Player", mention="<@20>", display_avatar=SimpleNamespace(url="https://example.com/avatar"))
+        for stage in ("db", "join", "success"):
+            with self.subTest(stage=stage):
+                thread = Mock(id=30, mention="<#30>")
+                thread.add_user = AsyncMock(side_effect=forbidden if stage == "join" else None)
+                thread.send = AsyncMock(return_value=SimpleNamespace(pin=AsyncMock()))
+                thread.delete = AsyncMock()
+                parent = Mock(spec=discord.TextChannel, create_thread=AsyncMock(return_value=thread))
+                parent.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages_in_threads=True)
+                parent.id = 5
+                db = Mock(get_next_ticket_number=Mock(return_value=1), get_setting=Mock(return_value=None))
+                if stage == "db":
+                    db.save_ticket.side_effect = sqlite3.OperationalError("disk I/O error")
+                with (
+                    patch.object(tickets, "_check_user_can_create_ticket", return_value=None),
+                    patch.object(tickets, "get_or_create_spec_role", return_value=None),
+                    patch.object(tickets, "pick_random_staff_for_ticket", return_value=(None, None)),
+                    patch.object(tickets, "alert_ticket_issue") as alert_issue,
+                ):
+                    if stage == "success":
+                        created, _ = await tickets.create_ticket_channel(guild, user, db, parent)
+                    else:
+                        with self.assertLogs(tickets.logger, level="WARNING"):
+                            created, _ = await tickets.create_ticket_channel(guild, user, db, parent)
+                if stage == "success":
+                    self.assertIs(created, thread)
+                    thread.add_user.assert_awaited_once_with(user)
+                    thread.delete.assert_not_awaited()
+                    db.delete_ticket.assert_not_called()
+                else:
+                    self.assertIsNone(created)
+                    thread.delete.assert_awaited_once()
+                    db.delete_ticket.assert_called_once_with(30)
+                    if stage == "join":
+                        alert_issue.assert_awaited_once()
+
+    async def test_live_preview_reads_private_thread_and_legacy_text_channel(self):
+        import discord
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, Mock
+        from cogs import tickets
+
+        async def history(**kwargs):
+            self.assertEqual(kwargs, {"limit": 30, "oldest_first": False})
+            yield SimpleNamespace(
+                created_at=datetime.now(timezone.utc), author=SimpleNamespace(bot=False, name="Игрок"),
+                clean_content="Живая переписка", attachments=[],
+            )
+
+        for channel_type in (discord.Thread, discord.TextChannel):
+            with self.subTest(channel_type=channel_type):
+                channel = Mock(spec=channel_type, history=history)
+                guild = Mock(get_channel_or_thread=Mock(return_value=None), fetch_channel=AsyncMock(return_value=channel))
+                pages, path = await tickets._load_ticket_transcript_pages(guild, {"dc_channel_id": 30, "status": "open"})
+                self.assertIn("Живая переписка", pages[0])
+                self.assertIsNone(path)
+                guild.fetch_channel.assert_awaited_once_with(30)
+
+    async def test_streamed_transcript_preserves_complete_file_on_retry_failure(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        from cogs import tickets
+
+        now = datetime.now(timezone.utc)
+        author = SimpleNamespace(bot=False, name="Игрок", id=123456789012345678)
+
+        async def history(**kwargs):
+            self.assertEqual(kwargs, {"limit": None, "oldest_first": True})
+            for idx in range(130):
+                yield SimpleNamespace(created_at=now, author=author, clean_content=f"Сообщение {idx}", attachments=[])
+
+        async def interrupted_history(**kwargs):
+            async for message in history(**kwargs):
+                yield message
+            raise OSError("history interrupted")
+
+        channel = SimpleNamespace(id=30, name="тикет-030", guild=SimpleNamespace(name="Vanilla Land"), history=history)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tickets.Config, "TRANSCRIPTS_DIR", tmp):
+            path = Path(await tickets.save_transcript_to_file(channel))
+            full_text = path.read_text(encoding="utf-8")
+            self.assertEqual(full_text.count("Сообщение "), 130)
+            self.assertIn("Сообщение 129", full_text)
+            preview, truncated = tickets.format_transcript_inline(str(path), max_chars=100)
+            self.assertTrue(truncated)
+            self.assertNotIn("123456789012345678", preview)
+            self.assertLessEqual(len(preview), 100)
+
+            channel.history = interrupted_history
+            with self.assertRaises(OSError):
+                await tickets.save_transcript_to_file(channel)
+            self.assertEqual(path.read_text(encoding="utf-8"), full_text)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+
+class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_welcome_is_a_text_embed_after_screening_and_can_be_disabled(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock
+        from cogs.logs import LogsCog
+        from design import Colors
+
+        cog = LogsCog.__new__(LogsCog)
+        cog.db = Mock(get_setting=Mock(return_value=None), claim_member_event=Mock(side_effect=[True, False]))
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock())
+        guild = SimpleNamespace(id=7, get_channel=Mock(return_value=channel))
+        member = SimpleNamespace(guild=guild, id=8, mention="<@8>", bot=False, pending=True)
+        await cog._send_welcome(member)
+        channel.send.assert_not_awaited()
+        verified = SimpleNamespace(**{**vars(member), "pending": False})
+        await cog.on_member_update(member, verified)
+        await cog._send_welcome(verified)
+        channel.send.assert_awaited_once()
+        embed = channel.send.call_args.kwargs["embed"]
+        self.assertEqual(embed.colour.value, Colors.DARK)
+        self.assertIn("<@8>", embed.description)
+        self.assertIsNone(embed.image.url)
+        self.assertNotIn("view", channel.send.call_args.kwargs)
+        cog.db.get_setting.return_value = "0"
+        await cog._send_welcome(verified)
+        self.assertEqual(cog.db.claim_member_event.call_count, 2)
+
+    async def test_command_audit_routes_and_colors_categories_independently(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock
+        from cogs.security import SecurityCog
+        from config import Config
+        from design import Colors
+
+        cog = SecurityCog.__new__(SecurityCog)
+        state = {}
+        cog.db = Mock(get_setting=Mock(side_effect=state.get))
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=7), send=AsyncMock())
+        cog._resolve_channel = AsyncMock(return_value=channel)
+        dangerous = {"operator": "Moderator", "command": "/irp restore", "category": "dangerous"}
+        await cog.handle_admin_perm_alert(dangerous)
+        cog._resolve_channel.assert_awaited_once_with(Config.MC_DANGEROUS_LOG_CHANNEL_ID)
+        self.assertEqual(channel.send.call_args.kwargs["embed"].colour.value, Colors.GREEN)
+
+        state["log_enabled:7:dangerous"] = "0"
+        await cog.handle_admin_perm_alert(dangerous)
+        channel.send.assert_awaited_once()
+        await cog.handle_admin_perm_alert({"operator": "CONSOLE", "command": "/luckperms:lp info"})
+        self.assertEqual(channel.send.await_count, 2)
+        self.assertEqual(channel.send.call_args.kwargs["embed"].colour.value, Colors.DARK)
+
+    async def test_profile_command_ignores_spaces_and_case_after_prefix(self):
+        from unittest.mock import Mock, patch
+        with patch("logging.basicConfig"):
+            import main
+
+        with patch.object(main, "DatabaseManager", return_value=Mock()):
+            bot = main.VanillaSupportBot()
+        bot._connection.user = SimpleNamespace(id=10)
+        bot.add_command(BridgeCog.profile_cmd.copy())
+        try:
+            for content in ("! Профиль Steve", "!профиль Steve", "!  ПРОФИЛЬ Steve"):
+                with self.subTest(content=content):
+                    message = SimpleNamespace(content=content, author=SimpleNamespace(id=11), _state=bot._connection)
+                    ctx = await bot.get_context(message)
+                    self.assertEqual(ctx.command.name, "profile")
+                    self.assertEqual(ctx.view.read_rest().strip(), "Steve")
+        finally:
+            await bot.close()
+
+    async def test_top_hides_nickname_in_summary_and_categories_without_changing_data(self):
+        import tempfile
+        from pathlib import Path
+        from cogs.bridge import TopLeaderboardView
+        from database import DatabaseManager
+
+        ranks = [{"player": "StEvE", "value": 80}, {"player": "Alex", "value": 30}]
+        data = {key: ranks for key in ("playtime", "diamonds", "debris", "kills", "deaths")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = DatabaseManager(str(root / "top.db"), str(root / "transcripts"))
+            try:
+                view = TopLeaderboardView(data, season=4, db=db)
+                self.assertTrue(db.set_top_player_hidden(4, "Steve", True))
+                self.assertFalse(db.set_top_player_hidden(4, "steve", True))
+                for category in ("all", *data):
+                    view.current_cat = category
+                    embed = view.build_embed()
+                    self.assertNotIn("StEvE", str(embed.to_dict()))
+                    self.assertIn("`#1` **Alex**", str(embed.to_dict()))
+                self.assertEqual(ranks[0]["player"], "StEvE")
+                self.assertFalse(db.get_top_hidden_players(3))
+                self.assertTrue(db.set_top_player_hidden(4, "STEVE", False))
+                self.assertIn("StEvE", view.build_embed().description)
+                view.stop()
+            finally:
+                db.close()
+
+    async def test_general_logs_exclude_ticket_messages(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock
+        from cogs.logs import LogsCog
+
+        cog = LogsCog.__new__(LogsCog)
+        cog.db = Mock(is_ticket_channel=Mock(side_effect=lambda channel_id: channel_id == 31))
+        cog.db.is_automod_enabled.return_value = False
+        cog._cache_message = AsyncMock()
+        log_channel = SimpleNamespace(id=90, send=AsyncMock())
+        cog.get_log_channel = Mock(return_value=log_channel)
+        guild = Mock(owner_id=10, get_channel_or_thread=Mock(return_value=None))
+        author = Mock(spec=discord.Member, id=20, bot=False, mention="<@20>", guild=guild, roles=[])
+        author.guild_permissions = SimpleNamespace(administrator=False)
+        private = Mock(spec=discord.Thread, id=30, is_private=Mock(return_value=True))
+        legacy = Mock(spec=discord.TextChannel, id=31)
+        legacy.name = "переименованный-тикет"
+        unknown = Mock(spec=discord.PartialMessageable, id=33)
+        for channel in (private, legacy, unknown):
+            with self.subTest(channel_id=channel.id):
+                before = SimpleNamespace(author=author, guild=guild, channel=channel, clean_content="Переписка")
+                after = SimpleNamespace(clean_content="Новое сообщение")
+                guild.get_channel_or_thread.return_value = channel
+                await cog.on_message(before)
+                await cog.on_message_delete(before)
+                await cog.on_message_edit(before, after)
+                await cog._send_cached_delete_log(guild, channel.id, 100, {"content": before.clean_content})
+        cog._cache_message.assert_not_awaited()
+        log_channel.send.assert_not_awaited()
+
+        channel = SimpleNamespace(id=32, name="общий", mention="<#32>")
+        before = SimpleNamespace(author=author, guild=guild, channel=channel, clean_content="Первый вариант")
+        after = SimpleNamespace(clean_content="Второй вариант", jump_url="https://discord.com", id=101)
+        await cog.on_message(before)
+        await cog.on_message_edit(before, after)
+        cog._cache_message.assert_awaited_once_with(before)
+        log_channel.send.assert_awaited_once()
+        self.assertIn(after.clean_content, log_channel.send.call_args.kwargs["embed"].description)
+
+    async def test_auto_unmute_keeps_record_until_role_is_removed(self):
+        import discord
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import moderation
+
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions")
+        role = Mock()
+        member = Mock(roles=[role], is_timed_out=Mock(return_value=False))
+        member.remove_roles = AsyncMock(side_effect=[forbidden, None])
+        guild = Mock(get_member=Mock(return_value=member))
+        bot = Mock(get_guild=Mock(return_value=guild))
+        db = Mock(get_expired_mutes=Mock(return_value=[(20, 30, "reason")]), get_expired_vc_bans=Mock(return_value=[]))
+        cog = moderation.ModerationCog.__new__(moderation.ModerationCog)
+        cog.bot = bot
+        cog.db = db
+        cog._mute_retry_after = {}
+        tick = moderation.ModerationCog.auto_unpunish_loop.coro
+        with patch.object(moderation, "get_all_mute_roles", return_value=[role]):
+            with patch.object(moderation.time, "time", return_value=1000), self.assertLogs(moderation.logger, level="ERROR"):
+                await tick(cog)
+            db.delete_mute.assert_not_called()
+            with patch.object(moderation.time, "time", return_value=1001):
+                await tick(cog)
+            member.remove_roles.assert_awaited_once()
+            with patch.object(moderation.time, "time", return_value=1301):
+                await tick(cog)
+        self.assertEqual(member.remove_roles.await_count, 2)
+        db.delete_mute.assert_called_once_with(20, 30)
+
+    async def test_startup_salvages_before_archiving_and_does_not_log_proxy_url(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+        with patch("logging.basicConfig"):
+            import main
+
+        bot = MagicMock()
+        bot.start = AsyncMock()
+        proxy_url = "http://sample:test-password@example.invalid:8080"
+        config = SimpleNamespace(DISCORD_TOKEN="test-token", DISCORD_PROXY=proxy_url)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_db = root / "tickets.db.corrupted_test"
+            old_db.touch()
+
+            def salvage(filename):
+                self.assertTrue(Path(filename).is_file())
+                return 1
+
+            bot.db.salvage_corrupted_file = Mock(side_effect=salvage)
+            with (
+                patch.object(main, "Config", config),
+                patch.object(main, "__file__", str(root / "main.py")),
+                patch.object(main, "install_dns_fallback"),
+                patch.object(main, "acquire_process_lock", return_value=True),
+                patch.object(main, "VanillaSupportBot", return_value=bot),
+                self.assertLogs(main.logger, level="INFO") as log,
+            ):
+                await main.main()
+
+            bot.db.salvage_corrupted_file.assert_called_once_with(str(old_db))
+            self.assertFalse(old_db.exists())
+            self.assertTrue((root / "backups" / "archive_corrupted" / old_db.name).is_file())
+        bot.start.assert_awaited_once_with(config.DISCORD_TOKEN)
+        self.assertNotIn("test-password", "\n".join(log.output))
+        self.assertIn("прокси", "\n".join(log.output))
 
 
 if __name__ == "__main__":

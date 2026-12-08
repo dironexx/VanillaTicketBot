@@ -31,7 +31,7 @@ public class ChatBridgeListener implements Listener {
     private void sendToBridge(String payload) {
         try {
             BridgeClient client = this.plugin.getBridgeClient();
-            if (client != null && client.isConnected()) {
+            if (client != null) {
                 client.send(payload);
             }
         } catch (Exception ignored) {
@@ -122,13 +122,6 @@ public class ChatBridgeListener implements Listener {
             event.getPlayer().sendMessage(this.plugin.buildTelegramComponent());
             return;
         }
-        if (cmd.equals("/op") || cmd.equals("/deop") || cmd.equals("/lp") || cmd.equals("/luckperms")) {
-            Player p = event.getPlayer();
-            if (p.isOp() || p.hasPermission("vanillabridge.admin") || p.hasPermission("luckperms.*")) {
-                String opPayload = "{\"type\":\"admin_perm_alert\",\"operator\":\"" + this.escapeJson(p.getName()) + "\",\"command\":\"" + this.escapeJson(msg) + "\"}";
-                this.sendToBridge(opPayload);
-            }
-        }
         if (cmd.equals("/whitelist")) {
             Player p = event.getPlayer();
             if (p.isOp() || p.hasPermission("minecraft.command.whitelist") || p.hasPermission("vanillabridge.admin")) {
@@ -141,19 +134,29 @@ public class ChatBridgeListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerCommandAudit(PlayerCommandPreprocessEvent event) {
+        this.auditCommand(event.getPlayer().getName(), event.getMessage());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onServerCommand(ServerCommandEvent event) {
         String msg = event.getCommand().trim();
         String lower = msg.toLowerCase(Locale.ROOT);
-        String cmd = "/" + lower.split(" ")[0];
-        if (cmd.equals("/op") || cmd.equals("/deop") || cmd.equals("/lp") || cmd.equals("/luckperms")) {
-            String opPayload = "{\"type\":\"admin_perm_alert\",\"operator\":\"CONSOLE\",\"command\":\"/" + this.escapeJson(msg) + "\"}";
-            this.sendToBridge(opPayload);
-        }
+        this.auditCommand(event.getSender().getName(), msg);
         if (lower.equals("whitelist on") || lower.equals("/whitelist on")) {
             this.sendToBridge("{\"type\":\"whitelist_status\",\"enabled\":true,\"reason\":\"Технические работы на сервере\"}");
         } else if (lower.equals("whitelist off") || lower.equals("/whitelist off")) {
             this.sendToBridge("{\"type\":\"whitelist_status\",\"enabled\":false,\"reason\":\"Технические работы завершены\"}");
+        }
+    }
+
+    private void auditCommand(String operator, String rawCommand) {
+        String command = rawCommand.strip();
+        String category = CommandAudit.category(command, this.plugin.getConfig().getStringList("audit.dangerous-commands"));
+        if (category != null) {
+            String displayed = command.startsWith("/") ? command : "/" + command;
+            this.sendToBridge(BridgePackets.encode(new BridgePackets.AdminCommand(operator, displayed, category)));
         }
     }
 
