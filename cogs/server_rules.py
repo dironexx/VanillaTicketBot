@@ -1,3 +1,4 @@
+import logging
 import re
 from pathlib import Path
 
@@ -10,10 +11,15 @@ from design import AG, RulesLinkView
 
 RULES_FILE = Path(__file__).resolve().parents[1] / 'docs' / 'SERVER_RULES.md'
 _HEADING = re.compile(r'^## (?:(\d+(?:\.\d+)*)\. )?(.+)$', re.MULTILINE)
+logger = logging.getLogger('VanillaBot.Rules')
 
 
 def _load_rules() -> list[dict[str, str]]:
-    text = RULES_FILE.read_text(encoding='utf-8')
+    try:
+        text = RULES_FILE.read_text(encoding='utf-8')
+    except (OSError, UnicodeError) as err:
+        logger.warning('Локальный свод правил %s недоступен: %s. Оставляю ссылку на официальный сайт.', RULES_FILE, err)
+        return []
     headings = list(_HEADING.finditer(text))
     return [
         {
@@ -30,12 +36,15 @@ SERVER_RULES = _load_rules()
 def build_rules_overview(guild: discord.Guild | None = None) -> discord.Embed:
     sections = [f"**{rule['id']}.** {rule['title']}" for rule in SERVER_RULES if rule['id'].isdigit()]
     icon_url = guild.icon.url if guild and guild.icon else None
+    description = f'**[Открыть полный свод правил]({Config.RULES_URL})**'
+    if sections:
+        description += '\n\n' + '\n'.join(sections)
+        description += '\n\nПоиск по номеру или теме: `/rule 2.5.1`, `/rule апелляция`.'
+    else:
+        description += '\n\nЛокальный поиск недоступен. Все пункты есть на сайте.'
     return AG.embed(
         title='Правила сервера • Vanilla Land',
-        description=(f'**[Открыть полный свод правил]({Config.RULES_URL})**\n\n'
-                     + '\n'.join(sections)
-                     + '\n\nПоиск по номеру или теме: `/rule 2.5.1`, `/rule апелляция`. '
-                       'Обращения принимаются через тикеты в #поддержка.'),
+        description=description + '\nОбращения принимаются через тикеты в #поддержка.',
         footer='Vanilla Land • Правила', footer_icon=icon_url, thumbnail=icon_url,
     )
 

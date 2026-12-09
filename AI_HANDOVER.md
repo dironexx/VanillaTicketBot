@@ -115,7 +115,7 @@ python -X utf8 -m unittest discover -s tests -v
 cd scratch/VanillaBridgeProject
 mvn clean package -DskipTests
 ```
-*(Готовый артефакт собирается в `target/VanillaBridge-1.6.1.jar`).*
+*(Готовый артефакт собирается в `target/VanillaBridge-1.6.3.jar`).*
 
 ### Сборка архива обновления для хостинга
 ```bash

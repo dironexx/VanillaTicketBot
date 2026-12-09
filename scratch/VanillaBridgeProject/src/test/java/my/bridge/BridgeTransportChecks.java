@@ -51,6 +51,13 @@ public final class BridgeTransportChecks {
         require(CommandAudit.category("/co lookup", watched) == null, "ordinary command omitted");
         require("luckperms".equals(CommandAudit.category("/luckperms:lp info", watched)), "LuckPerms category");
         require("permissions".equals(CommandAudit.category("minecraft:op", watched)), "OP category");
+        var position = new BridgePackets.CommandPosition("world_nether", -15, 64, 123);
+        var audit = BridgePackets.object(BridgePackets.encode(new BridgePackets.AdminCommand("Moderator", "/co rollback", "dangerous", position)));
+        var coordinates = audit.getAsJsonObject("position");
+        require(coordinates.get("world").getAsString().equals("world_nether"), "audit world");
+        require(coordinates.get("x").getAsInt() == -15 && coordinates.get("y").getAsInt() == 64 && coordinates.get("z").getAsInt() == 123, "audit coordinates");
+        var console = BridgePackets.object(BridgePackets.encode(new BridgePackets.AdminCommand("CONSOLE", "/co rollback", "dangerous", null)));
+        require(!console.has("position"), "console has no position");
         System.out.println("Bridge packet and queue checks passed");
     }
 

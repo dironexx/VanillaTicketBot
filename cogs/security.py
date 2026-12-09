@@ -808,6 +808,16 @@ class SecurityCog(commands.Cog, name="Безопасность"):
             color=color,
             timestamp=datetime.now(timezone.utc),
         )
+        if category == "dangerous":
+            position = data.get("position")
+            coords = [position.get(axis) for axis in ("x", "y", "z")] if isinstance(position, dict) else []
+            world = position.get("world") if isinstance(position, dict) else None
+            if isinstance(world, str) and world.strip() and coords and all(type(value) is int and abs(value) <= 2**31 for value in coords):
+                safe_world = world.replace("`", "'").replace("\n", " ")[:80]
+                coordinate_text = f"Мир: `{safe_world}` • X: `{coords[0]}` • Y: `{coords[1]}` • Z: `{coords[2]}`"
+            else:
+                coordinate_text = "Не передана — команда консоли или старая версия плагина."
+            embed.add_field(name="Позиция исполнителя", value=coordinate_text, inline=False)
         embed.set_footer(text="Vanilla Land • Аудит команд Minecraft")
         try:
             await target_ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -1303,17 +1313,24 @@ class SecurityCog(commands.Cog, name="Безопасность"):
         await ctx.send(embed=embed)
 
     # --- ИДЕЯ 25: RULES SYNC ---
-    @commands.command(
+    @commands.hybrid_command(
         name="rules_sync",
         aliases=["синхронизация_правил", "обновить_правила"],
+        description="Опубликовать актуальный свод правил в текущем канале",
     )
     async def rules_sync_cmd(self, ctx: commands.Context):
         if not is_tech_admin_or_owner(ctx):
             return await ctx.send("Команда доступна только технической администрации.", ephemeral=True)
+        if ctx.interaction:
+            await ctx.defer()
 
+        try:
+            rules_file = discord.File(RULES_FILE, filename="VanillaLand-rules.md")
+        except OSError:
+            return await ctx.send(embed=build_rules_overview(ctx.guild), view=RulesLinkView())
         await ctx.send(
             embed=build_rules_overview(ctx.guild), view=RulesLinkView(),
-            file=discord.File(RULES_FILE, filename="VanillaLand-rules.md"),
+            file=rules_file,
         )
 
     # --- ГЛУБОКИЙ HEALTHCHECK & СТАТУС ДЛЯ ТЕХ. АДМИНИСТРАЦИИ ---

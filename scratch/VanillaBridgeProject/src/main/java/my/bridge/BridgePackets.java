@@ -76,9 +76,11 @@ final class BridgePackets {
         return value;
     }
 
-    record AdminCommand(String operator, String command, String category, String type) {
-        AdminCommand(String operator, String command, String category) {
-            this(operator, command, category, "admin_perm_alert");
+    record CommandPosition(String world, int x, int y, int z) {}
+
+    record AdminCommand(String operator, String command, String category, CommandPosition position, String type) {
+        AdminCommand(String operator, String command, String category, CommandPosition position) {
+            this(operator, command, category, position, "admin_perm_alert");
         }
     }
 }

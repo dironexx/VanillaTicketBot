@@ -388,7 +388,8 @@ class UtilityCog(commands.Cog, name="Утилиты"):
         await ctx.send(embed=embed)
 
     # --- REMIND ---
-    @commands.command(name="remind", aliases=["напомни", "напоминание"])
+    @commands.hybrid_command(name="remind", aliases=["напомни", "напоминание"], description="Поставить напоминание в текущем канале")
+    @app_commands.describe(duration="Через сколько напомнить: 10m, 1h или 1d", text="Текст напоминания")
     async def remind_cmd(self, ctx: commands.Context, duration: str, *, text: str):
         sec = parse_duration_sec(duration)
         if not sec or sec < 10:

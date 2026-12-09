@@ -234,11 +234,14 @@ async def sync_spec_role_to_tickets(guild: Optional[discord.Guild], spec_role: O
         await asyncio.gather(*tasks)
 
 
+_THREAD_MEMBERSHIP_NOTICES = (discord.MessageType.recipient_add, discord.MessageType.recipient_remove)
+
+
 def get_ticket_ping_role_ids(db: DatabaseManager, topic_key: Optional[str] = None) -> list[int]:
-    """Роли, которые пингуются в тикетах (по категории или общие).
+    """Дополнительные роли, которые пингуются в тикетах (по теме или общие).
 
     Приоритет: настройка конкретной темы в БД -> общая настройка в БД -> Config.TICKET_PING_ROLE_ID.
-    Пустая строка в БД означает «не пинговать никого» (явно очищено командой).
+    Пустая строка в БД отключает дополнительные пинги ролей.
     """
     if topic_key:
         try:
@@ -257,6 +260,44 @@ def get_ticket_ping_role_ids(db: DatabaseManager, topic_key: Optional[str] = Non
     if getattr(Config, "TICKET_PING_ROLE_ID", 0):
         return [int(Config.TICKET_PING_ROLE_ID)]
     return []
+
+
+async def _send_ticket_ping(channel, guild, db, topic_key, invited, *, text="", include_owner=False):
+    topic_roles = await _async_db_call(get_ticket_ping_role_ids, db, topic_key)
+    role_ids = dict.fromkeys((Config.TICKET_SUPERVISOR_ROLE_ID, *topic_roles) if include_owner else topic_roles)
+    roles = []
+    for role_id in role_ids:
+        role = guild.get_role(role_id) if role_id else None
+        if role is not None and not role.is_default():
+            roles.append(role)
+    mentions = [f"<@{member.id}>" for member in invited] + [role.mention for role in roles]
+    if not mentions and not text:
+        return
+    content = "\n".join(filter(None, (" ".join(mentions), text)))
+    await channel.send(
+        content,
+        allowed_mentions=discord.AllowedMentions(users=invited, roles=roles, everyone=False, replied_user=False),
+    )
+
+
+async def _ticket_topic_for_ping(db, guild_id, channel_id, topic_label):
+    saved = await _async_db_call(db.get_setting, f"ticket_topic:{channel_id}")
+    if isinstance(saved, str) and saved:
+        return saved
+
+    # Тикеты, открытые до сохранения кода темы, хранят только её название.
+    label = (topic_label or "").casefold()
+    if not label:
+        return None
+    raw = await _async_db_call(db.get_setting, _topics_key(guild_id))
+    topics = _topic_menu(raw)
+    matches = set()
+    for definition in (TICKET_TOPICS, topics):
+        for key, meta in definition.items():
+            name = meta["label"].casefold()
+            if label == name or label.startswith(name + " ("):
+                matches.add(key)
+    return matches.pop() if len(matches) == 1 else None
 
 
 def is_mod_or_admin(interaction_or_ctx) -> bool:
@@ -309,6 +350,8 @@ async def save_transcript_to_file(channel: TicketChannel) -> str:
             lines: list[str] = []
             wrote_batch = False
             async for msg in channel.history(limit=None, oldest_first=True):
+                if getattr(msg, "type", None) in _THREAD_MEMBERSHIP_NOTICES:
+                    continue
                 msg_time = msg.created_at.astimezone(MSK).strftime("%d.%m %H:%M:%S")
                 if msg.author.bot and msg.embeds:
                     for emb in msg.embeds:
@@ -1004,6 +1047,7 @@ async def transfer_ticket_staff(
     old_spec_id = meta.get("assigned_spec_id")
     spec_role = await get_or_create_spec_role(guild, db)
     open_counts = await _async_db_call(db.get_staff_open_ticket_counts)
+    duty = (await _get_staff_rotation(db, guild.id)).get("duty", {})
     exclude_ids = {actor.id}
     if old_mod_id:
         exclude_ids.add(int(old_mod_id))
@@ -1017,6 +1061,7 @@ async def transfer_ticket_staff(
         author_id,
         open_counts=open_counts,
         exclude_ids=exclude_ids,
+        duty=duty,
     )
     if not new_mod and not new_spec:
         new_mod, new_spec = pick_random_staff_for_ticket(
@@ -1025,6 +1070,7 @@ async def transfer_ticket_staff(
             author_id,
             open_counts=open_counts,
             exclude_ids={actor.id},
+            duty=duty,
         )
     if not new_mod and not new_spec:
         return False, "Не удалось найти другого свободного модератора или спека."
@@ -1062,9 +1108,10 @@ async def transfer_ticket_staff(
 
     assigned_mentions = " ".join(m.mention for m in (new_mod, new_spec) if m is not None)
     try:
-        await channel.send(
-            f"Сотрудник **{actor.display_name}** передал обращение. "
-            f"Новые ответственные: {assigned_mentions or 'персонал'}."
+        topic_key = await _ticket_topic_for_ping(db, guild.id, channel.id, meta.get("topic"))
+        await _send_ticket_ping(
+            channel, guild, db, topic_key, [m for m in (new_mod, new_spec) if m is not None],
+            text=f"Сотрудник **{discord.utils.escape_markdown(actor.display_name)}** передал обращение.",
         )
     except discord.HTTPException:
         pass
@@ -1116,21 +1163,25 @@ def pick_random_staff_for_ticket(
     *,
     open_counts: Optional[dict[int, int]] = None,
     exclude_ids: Optional[set[int]] = None,
+    duty: Optional[dict[str, str]] = None,
 ) -> tuple[Optional[discord.Member], Optional[discord.Member]]:
-    """Выбирает 1 модератора и 1 спека с балансировкой нагрузки (приоритет онлайн + минимум открытых тикетов)."""
+    """Выбирает модератора и спека с учётом смены и нагрузки."""
     counts = open_counts or {}
+    duty = duty or {}
     blocked = set(exclude_ids or set())
     blocked.add(exclude_user_id)
 
     def _pick_balanced(pool: list[discord.Member]) -> Optional[discord.Member]:
         if not pool:
             return None
+        on_duty = [m for m in pool if duty.get(str(m.id)) == "active"]
         online = [m for m in pool if m.status != discord.Status.offline]
-        active_pool = online or pool
+        active_pool = on_duty or online or pool
         min_load = min(counts.get(m.id, 0) for m in active_pool)
         least_busy = [m for m in active_pool if counts.get(m.id, 0) == min_load]
         return random.choice(least_busy)
 
+    blocked.update(int(member_id) for member_id, state in duty.items() if state == "pause" and member_id.isdigit())
     mod_candidates, spec_candidates = _staff_pools(guild, spec_role, blocked)
     picked_mod = _pick_balanced(mod_candidates)
     if picked_mod:
@@ -1139,33 +1190,33 @@ def pick_random_staff_for_ticket(
     return picked_mod, picked_spec
 
 
-async def _assign_initial_staff(guild, db, thread, parent, spec_role, author_id, assigned_role_id):
-    async with _STAFF_ASSIGN_LOCK:
-        moderators, helpers = _staff_pools(guild, spec_role, {author_id}, assigned_role_id)
-        if not moderators and not helpers:
-            return None, None
-        key = f"ticket_staff_rotation:{guild.id}"
-        raw = await _async_db_call(db.get_setting, key)
-        history = json.loads(raw) if raw else {}
-        counts = await _async_db_call(db.get_staff_open_ticket_counts)
-        mod, helper = choose_staff_rotation(moderators, helpers, counts, history)
-        added = set()
-        for member in (mod, helper):
-            if member is None:
-                continue
-            try:
-                await thread.add_user(member)
-            except discord.HTTPException as err:
-                logger.warning("Не удалось добавить %s в ветку %s: %s", member.id, thread.id, err)
-                await alert_ticket_issue(guild, db, f"thread-add:{parent.id}", f"{parent.mention}: Discord не добавил участника тикета (HTTP {err.status}). Проверьте доступ к родителю и управление ветками у бота.")
-            else:
-                added.add(member.id)
-        mod = mod if mod and mod.id in added else None
-        helper = helper if helper and helper.id in added else None
-        if mod or helper:
-            record_staff_rotation(history, mod, helper)
-            await _async_db_call(db.set_setting, key, json.dumps(history))
-        return mod, helper
+def _staff_rotation_key(guild_id: int) -> str:
+    return f"ticket_staff_rotation:{guild_id}"
+
+
+async def _get_staff_rotation(db: DatabaseManager, guild_id: int) -> dict:
+    raw = await _async_db_call(db.get_setting, _staff_rotation_key(guild_id))
+    return json.loads(raw) if isinstance(raw, str) and raw else {}
+
+
+async def _assign_initial_staff(guild, db, thread, parent, spec_role, author_id, assigned_role_id, history):
+    moderators, helpers = _staff_pools(guild, spec_role, {author_id}, assigned_role_id)
+    if not moderators and not helpers:
+        return None, None
+    counts = await _async_db_call(db.get_staff_open_ticket_counts)
+    mod, helper = choose_staff_rotation(moderators, helpers, counts, history)
+    added = set()
+    for member in (mod, helper):
+        if member is None:
+            continue
+        try:
+            await thread.add_user(member)
+        except discord.HTTPException as err:
+            logger.warning("Не удалось добавить %s в ветку %s: %s", member.id, thread.id, err)
+            await alert_ticket_issue(guild, db, f"thread-add:{parent.id}", f"{parent.mention}: Discord не добавил участника тикета (HTTP {err.status}). Проверьте доступ к родителю и управление ветками у бота.")
+        else:
+            added.add(member.id)
+    return mod if mod and mod.id in added else None, helper if helper and helper.id in added else None
 
 
 async def _ensure_parent_allows_thread_messages(
@@ -1353,20 +1404,6 @@ async def create_ticket_channel(
                     reason="Персональное разрешение писать в своей ветке тикета",
                 )
 
-            picked_mod, picked_spec = await _assign_initial_staff(
-                guild, db, ticket_thread, parent_channel, spec_role, user.id, assigned_role_id
-            )
-
-            await _async_db_call(
-                db.update_ticket_meta,
-                ticket_thread.id,
-                topic=topic_label,
-                assigned_mod_id=picked_mod.id if picked_mod else None,
-                assigned_spec_id=picked_spec.id if picked_spec else None,
-                form_summary=form_summary,
-                sla_stage=0,
-                staff_replied=0,
-            )
         except (discord.HTTPException, sqlite3.Error) as err:
             return await _cancel_ticket_creation(ticket_thread, db, err)
 
@@ -1383,9 +1420,6 @@ async def create_ticket_channel(
         embed.set_author(name="Vanilla Land • Служба поддержки", icon_url=guild.icon.url if guild.icon else None)
         embed.set_thumbnail(url=user.display_avatar.url)
         embed.add_field(name="Автор", value=user.mention, inline=True)
-        staff_parts = [m.mention for m in (picked_mod, picked_spec) if m is not None]
-        embed.add_field(name="Ответственные", value=" • ".join(staff_parts) if staff_parts else "Не назначены", inline=True)
-
         if form_answers:
             for q_title, q_val in form_answers:
                 clean_val = (q_val or "").strip() or "Не указано"
@@ -1394,13 +1428,37 @@ async def create_ticket_channel(
         embed.set_footer(text="Vanilla Land • Поддержка | Управление: !add, !remove, !rename, !transfer, !close")
 
         try:
-            starter_msg = await ticket_thread.send(embed=embed, view=InsideTicketView(db), allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as err:
-            return await _cancel_ticket_creation(ticket_thread, db, err)
-        try:
-            await ticket_thread.add_user(user)
-        except discord.HTTPException as err:
-            await alert_ticket_issue(guild, db, f"thread-add:{parent_channel.id}", f"{parent_channel.mention}: Discord не добавил автора в приватную ветку (HTTP {err.status}). Проверьте доступ к родительскому каналу и права бота.")
+            async with _STAFF_ASSIGN_LOCK:
+                history = await _get_staff_rotation(db, guild.id)
+                picked_mod, picked_spec = await _assign_initial_staff(
+                    guild, db, ticket_thread, parent_channel, spec_role, user.id, assigned_role_id, history,
+                )
+                await _async_db_call(
+                    db.update_ticket_meta,
+                    ticket_thread.id,
+                    topic_key=topic_key,
+                    topic=topic_label,
+                    assigned_mod_id=picked_mod.id if picked_mod else None,
+                    assigned_spec_id=picked_spec.id if picked_spec else None,
+                    form_summary=form_summary,
+                    sla_stage=0,
+                    staff_replied=0,
+                )
+                staff_parts = [m.mention for m in (picked_mod, picked_spec) if m is not None]
+                embed.insert_field_at(1, name="Ответственные", value=" • ".join(staff_parts) or "Не назначены", inline=True)
+                starter_msg = await ticket_thread.send(embed=embed, view=InsideTicketView(db), allowed_mentions=discord.AllowedMentions.none())
+                try:
+                    await ticket_thread.add_user(user)
+                except discord.HTTPException as err:
+                    await alert_ticket_issue(guild, db, f"thread-add:{parent_channel.id}", f"{parent_channel.mention}: Discord не добавил автора в приватную ветку (HTTP {err.status}). Проверьте доступ к родительскому каналу и права бота.")
+                    raise
+                if picked_mod or picked_spec:
+                    record_staff_rotation(history, picked_mod, picked_spec)
+                    try:
+                        await _async_db_call(db.set_setting, _staff_rotation_key(guild.id), json.dumps(history))
+                    except sqlite3.Error as err:
+                        logger.warning("Тикет %s открыт, но ротацию обновить не удалось: %s", ticket_thread.id, err)
+        except (discord.HTTPException, sqlite3.Error) as err:
             return await _cancel_ticket_creation(ticket_thread, db, err)
         if parent_channel.id != Config.PANEL_CHANNEL_ID and guild.me is not None:
             creator_role = guild.get_role(Config.TICKET_SUPERVISOR_ROLE_ID)
@@ -1415,10 +1473,7 @@ async def create_ticket_channel(
                         await alert_ticket_issue(guild, db, f"creator-access:{parent_channel.id}", f"{parent_channel.mention}: не удалось добавить создателя в тикет (HTTP {err.status}). Проверьте доступ к родительскому каналу.")
         try:
             invited = [m for m in (user, picked_mod, picked_spec) if m is not None]
-            await ticket_thread.send(
-                " ".join(m.mention for m in invited),
-                allowed_mentions=discord.AllowedMentions(users=invited, roles=False, everyone=False, replied_user=False),
-            )
+            await _send_ticket_ping(ticket_thread, guild, db, topic_key, invited, include_owner=True)
         except discord.HTTPException as err:
             logger.warning("Не удалось отправить пинг в тикет %s: %s", ticket_thread.id, err)
         try:
@@ -1950,6 +2005,16 @@ def _topics_key(guild_id: int) -> str:
     return f"ticket_topics:{guild_id}"
 
 
+def _standard_ticket_labels(topic_key: str) -> dict[str, ui.Label]:
+    if topic_key not in TICKET_TOPICS:
+        return {}
+    modal = build_ticket_modal(topic_key, None, None)
+    labels = {item.text: item for item in modal.children if isinstance(item, ui.Label)}
+    for label in labels.values():
+        modal.remove_item(label)
+    return labels
+
+
 async def _open_ticket_topic(interaction: discord.Interaction, db: DatabaseManager, fallback, topic_key: str):
     raw = await _async_db_call(db.get_setting, _topics_key(interaction.guild_id))
     meta = _topic_menu(raw).get(topic_key)
@@ -1968,12 +2033,18 @@ class ConfiguredTicketModal(ui.Modal):
     def __init__(self, db, fallback, key, meta):
         super().__init__(title=meta["label"][:45])
         self.db, self.fallback, self.key, self.meta = db, fallback, key, meta
-        self.add_item(ui.TextDisplay("Не указывайте пароли, токены и другие секреты."))
+        questions = meta["questions"]
+        if len(questions) < 5:
+            self.add_item(ui.TextDisplay("Не указывайте пароли, токены и другие секреты."))
+        standard = _standard_ticket_labels(key)
         self.fields = []
-        for question in meta.get("questions") or meta["hints"][:4]:
-            field = ui.TextInput(style=discord.TextStyle.paragraph, max_length=1000)
-            self.fields.append((question, field))
-            self.add_item(ui.Label(text=question, component=field))
+        for question in questions:
+            label = standard.pop(question, None)
+            if label is None:
+                field = ui.TextInput(style=discord.TextStyle.paragraph, max_length=1000)
+                label = ui.Label(text=question, component=field)
+            self.fields.append((question, label))
+            self.add_item(label)
 
     async def on_submit(self, interaction: discord.Interaction):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -1982,7 +2053,7 @@ class ConfiguredTicketModal(ui.Modal):
             return
         _, result = await create_ticket_channel(
             interaction.guild, interaction.user, self.db, self.fallback, self.key,
-            form_answers=[(question, field.value) for question, field in self.fields],
+            form_answers=[(question, _extract_label_value(label)) for question, label in self.fields],
             topic_override_label=self.meta["label"], bot=interaction.client,
         )
         await _safe_send_interaction(interaction, result)
@@ -2016,9 +2087,11 @@ class EditTicketTopicModal(ui.Modal, title="Редактор темы тикет
         super().__init__()
         self.db, self.key, self.raw, self.topics = db, key, raw, topics
         meta = topics.get(key, {})
+        self.standard_questions = list(_standard_ticket_labels(key))
+        current_questions = meta.get("questions") or self.standard_questions
         self.title_input = ui.TextInput(label="Название темы", default=meta.get("label"), max_length=45)
-        self.questions = ui.TextInput(label="Вопросы (по одному на строку, до 4)", style=discord.TextStyle.paragraph,
-                                      default="\n".join(meta.get("questions", [])), max_length=400, required=False)
+        self.questions = ui.TextInput(label="Вопросы (по одному на строку, до 5)", style=discord.TextStyle.paragraph,
+                                      default="\n".join(current_questions), max_length=400)
         position = list(topics).index(key) + 1 if key in topics else len(topics) + 1
         self.position = ui.TextInput(label="Позиция в меню", default=str(position), max_length=2)
         self.role = ui.TextInput(label="ID роли персонала (0 — стандартно)", default=str(meta.get("role_id", 0)), max_length=20)
@@ -2030,10 +2103,8 @@ class EditTicketTopicModal(ui.Modal, title="Редактор темы тикет
             return await _safe_send_interaction(interaction, "Редактор доступен только администратору.")
         title = self.title_input.value.strip()
         questions = [line.strip() for line in self.questions.value.splitlines() if line.strip()]
-        if not title or len(questions) > 4 or any(len(question) > 45 for question in questions):
-            return await _safe_send_interaction(interaction, "Укажите название и не более 4 вопросов по 45 символов.")
-        if self.key not in TICKET_TOPICS and not questions:
-            return await _safe_send_interaction(interaction, "Для новой темы нужен хотя бы один вопрос.")
+        if not title or not 1 <= len(questions) <= 5 or any(len(question) > 45 for question in questions):
+            return await _safe_send_interaction(interaction, "Укажите название и от 1 до 5 вопросов по 45 символов.")
         if not self.position.value.isascii() or not self.position.value.isdigit() or not self.role.value.isascii() or not self.role.value.isdigit():
             return await _safe_send_interaction(interaction, "Позиция и ID роли должны быть числами.")
         order = [key for key in self.topics if key != self.key]
@@ -2045,7 +2116,10 @@ class EditTicketTopicModal(ui.Modal, title="Редактор темы тикет
         order.insert(position - 1, self.key)
         saved = json.loads(self.raw) if self.raw else {}
         saved["order"] = order
-        saved.setdefault("topics", {})[self.key] = {"label": title, "questions": questions, "role_id": role_id}
+        override = {"label": title, "role_id": role_id}
+        if questions != self.standard_questions:
+            override["questions"] = questions
+        saved.setdefault("topics", {})[self.key] = override
         if self.key not in TICKET_TOPICS:
             saved["topics"][self.key]["desc"] = "Обращение в поддержку"
         description = "\n".join(f"• {line}" for line in questions) or "Используются стандартные вопросы темы."
@@ -2481,15 +2555,8 @@ class UserTicketsView(ui.View):
 
 class TicketPingTopicSelect(ui.Select):
     def __init__(self, parent_view: "TicketPingConfigView"):
-        options = [
-            discord.SelectOption(
-                label="Общие роли (по умолчанию)",
-                value="__default__",
-                description="Используются, если для категории не заданы свои роли",
-                default=(parent_view.selected_topic == "__default__"),
-            )
-        ]
-        for key, meta in TICKET_TOPICS.items():
+        options = []
+        for key, meta in parent_view.topics.items():
             options.append(
                 discord.SelectOption(
                     label=meta["label"],
@@ -2524,13 +2591,14 @@ class TicketPingRoleSelect(ui.RoleSelect):
         if interaction.user.id != self.parent_view.author_id:
             return await _safe_send_interaction(interaction, "Это меню открыто другим администратором.", ephemeral=True)
 
-        role_ids = [r.id for r in self.values]
+        role_ids = [r.id for r in self.values if not r.is_default()]
         setting_key = (
             "ticket_ping_role_ids"
             if self.parent_view.selected_topic == "__default__"
             else f"ticket_ping_role_ids:{self.parent_view.selected_topic}"
         )
         await _async_db_call(self.parent_view.db.set_setting, setting_key, ",".join(str(i) for i in role_ids))
+        self.parent_view.sync_options()
         await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
 
 
@@ -2540,15 +2608,20 @@ class TicketPingConfigView(ui.View):
         self.db = db
         self.guild = guild
         self.author_id = author_id
+        self.topics = _topic_menu(db.get_setting(_topics_key(guild.id)))
         self.selected_topic = "__default__"
         self.topic_select = TicketPingTopicSelect(self)
         self.role_select = TicketPingRoleSelect(self)
         self.add_item(self.topic_select)
         self.add_item(self.role_select)
+        self.sync_options()
 
     def sync_options(self) -> None:
         for opt in self.topic_select.options:
             opt.default = (opt.value == self.selected_topic)
+        topic = None if self.selected_topic == "__default__" else self.selected_topic
+        roles = (self.guild.get_role(rid) for rid in get_ticket_ping_role_ids(self.db, topic))
+        self.role_select.default_values = [role for role in roles if role is not None and not role.is_default()][:10]
 
     def _format_roles(self, role_ids: list[int]) -> str:
         if not role_ids:
@@ -2563,29 +2636,43 @@ class TicketPingConfigView(ui.View):
         selected_name = (
             "Общие роли (по умолчанию)"
             if self.selected_topic == "__default__"
-            else TICKET_TOPICS.get(self.selected_topic, {}).get("label", self.selected_topic)
+            else self.topics[self.selected_topic]["label"]
         )
         lines = []
         default_ids = get_ticket_ping_role_ids(self.db)
         lines.append(f"• **По умолчанию:** {self._format_roles(default_ids)}")
-        for key, meta in TICKET_TOPICS.items():
+        budget = 3600 - len(lines[0])
+        for key, meta in self.topics.items():
             custom_raw = self.db.get_setting(f"ticket_ping_role_ids:{key}")
             if custom_raw is not None:
                 ids = [int(x) for x in str(custom_raw).split(",") if x.strip().isdigit()]
-                lines.append(f"• **{meta['label']}:** {self._format_roles(ids)}")
+                line = f"• **{meta['label']}:** {self._format_roles(ids)}"
             else:
-                lines.append(f"• **{meta['label']}:** *по умолчанию*")
+                line = f"• **{meta['label']}:** *по умолчанию*"
+            if len(line) + 1 > budget:
+                lines.append("… Остальные темы доступны в меню ниже.")
+                break
+            lines.append(line)
+            budget -= len(line) + 1
 
         return AG.embed(
             title="Настройка пинга ролей по категориям тикетов",
             description=(
                 f"Выбрано: **{selected_name}**\n\n"
                 + "\n".join(lines)
-                + "\n\nВыберите категорию и укажите роли в меню ниже."
+                + "\n\nРоли применяются при открытии, напоминаниях и передаче тикета. В открытых тикетах настройки действуют на следующий пинг."
             ),
             color=Colors.BLUE,
             footer="Vanilla Land • Настройка тикетов",
         )
+
+    @ui.button(label="Общие роли", style=discord.ButtonStyle.primary, row=2)
+    async def default_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if interaction.user.id != self.author_id:
+            return await _safe_send_interaction(interaction, "Это меню открыто другим администратором.", ephemeral=True)
+        self.selected_topic = "__default__"
+        self.sync_options()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
     @ui.button(label="Сбросить категорию", style=discord.ButtonStyle.secondary, row=2)
     async def reset_btn(self, interaction: discord.Interaction, button: ui.Button):
@@ -2595,6 +2682,7 @@ class TicketPingConfigView(ui.View):
             await _async_db_call(self.db.set_setting, "ticket_ping_role_ids", "")
         else:
             await _async_db_call(self.db.delete_setting, f"ticket_ping_role_ids:{self.selected_topic}")
+        self.sync_options()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
@@ -2643,20 +2731,8 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        # Удаляем системные уведомления Discord о добавлении/исключении участников в ветке тикета
-        if (
-            message.guild
-            and isinstance(message.channel, discord.Thread)
-            and message.type in (discord.MessageType.recipient_add, discord.MessageType.recipient_remove)
-        ):
-            try:
-                if await _async_db_call(self.db.is_ticket_channel, message.channel.id):
-                    await message.delete()
-            except discord.Forbidden:
-                parent_id = message.channel.parent_id
-                await alert_ticket_issue(message.guild, self.db, f"thread-system-message:{parent_id}", f"<#{parent_id}>: Discord не позволяет удалить уведомление о составе ветки. Проверьте право «Управлять сообщениями».")
-            except (discord.HTTPException, sqlite3.Error) as err:
-                logger.debug("Не удалось убрать системное уведомление в тикете %s: %s", message.channel.id, err)
+        # Discord не позволяет удалять уведомления о составе ветки.
+        if message.type in _THREAD_MEMBERSHIP_NOTICES:
             return
 
         if message.author.bot or not message.guild or not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
@@ -2789,15 +2865,12 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                     continue
 
                 if stage == 0 and elapsed_min >= 120:
-                    pings = []
-                    if meta.get("assigned_mod_id"):
-                        pings.append(f"<@{meta['assigned_mod_id']}>")
-                    if meta.get("assigned_spec_id"):
-                        pings.append(f"<@{meta['assigned_spec_id']}>")
-                    if pings:
-                        await channel.send(
-                            f"{' '.join(pings)} — обращение ожидает ответа персонала уже 2 часа."
-                        )
+                    topic_key = await _ticket_topic_for_ping(self.db, channel.guild.id, ch_id, meta.get("topic"))
+                    assigned = [discord.Object(id=uid) for uid in (meta.get("assigned_mod_id"), meta.get("assigned_spec_id")) if uid]
+                    await _send_ticket_ping(
+                        channel, channel.guild, self.db, topic_key, assigned,
+                        text="Обращение ожидает ответа персонала уже 2 часа.",
+                    )
                     await _async_db_call(self.db.update_ticket_meta, ch_id, sla_stage=1)
 
                 elif stage == 1 and elapsed_min >= 240:
@@ -2806,6 +2879,7 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                     author_id = int(meta.get("user_id") or 0)
                     spec_role = await get_or_create_spec_role(channel.guild, self.db)
                     open_counts = await _async_db_call(self.db.get_staff_open_ticket_counts)
+                    duty = (await _get_staff_rotation(self.db, channel.guild.id)).get("duty", {})
                     exclude_ids: set[int] = set()
                     if old_mod_id:
                         exclude_ids.add(int(old_mod_id))
@@ -2818,7 +2892,10 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                         author_id,
                         open_counts=open_counts,
                         exclude_ids=exclude_ids,
+                        duty=duty,
                     )
+                    if not new_mod and not new_spec:
+                        continue
                     new_mod_id = new_mod.id if new_mod else old_mod_id
                     new_spec_id = new_spec.id if new_spec else old_spec_id
                     await _async_db_call(
@@ -2848,11 +2925,11 @@ class TicketsCog(commands.Cog, name="Тикеты"):
                                 except discord.HTTPException:
                                     pass
 
-                    new_pings = " ".join(m.mention for m in (new_mod, new_spec) if m is not None)
-                    if new_pings:
-                        await channel.send(
-                            f"Ответственные не ответили в течение 4 часов — назначены новые: {new_pings}."
-                        )
+                    topic_key = await _ticket_topic_for_ping(self.db, channel.guild.id, ch_id, meta.get("topic"))
+                    await _send_ticket_ping(
+                        channel, channel.guild, self.db, topic_key, [m for m in (new_mod, new_spec) if m is not None],
+                        text="Ответственные не ответили в течение 4 часов — назначены новые сотрудники.",
+                    )
 
                     if meta.get("log_message_id"):
                         log_ch = await get_ticket_log_channel(self.bot, self.db)
@@ -3079,8 +3156,13 @@ class TicketsCog(commands.Cog, name="Тикеты"):
     async def history_cmd(self, ctx: commands.Context):
         if not is_mod_or_admin(ctx):
             return await ctx.send("Эта команда доступна только персоналу.", ephemeral=True)
+        interaction = ctx.interaction
+        if interaction is None:
+            return await ctx.send("Для приватного списка активных обращений используйте `/history`.")
+        if not await _safe_defer(interaction):
+            return
 
-        tickets = self.db.get_all_active_tickets()
+        tickets = await _async_db_call(self.db.get_all_active_tickets)
         embed = AG.embed(
             title="Активные обращения • Vanilla Land",
             footer=f"Всего открыто: {len(tickets)}",
@@ -3088,16 +3170,51 @@ class TicketsCog(commands.Cog, name="Тикеты"):
 
         if not tickets:
             embed.description = "В данный момент нет открытых обращений."
-            return await ctx.send(embed=embed)
+            return await _safe_send_interaction(interaction, embed=embed)
 
         lines = []
         for ch_id, _u_id, u_name, last_act, _created in tickets:
             channel = self.bot.get_channel(ch_id)
-            ch_mention = channel.mention if channel else f"`#{ch_id}` (удален)"
+            ch_mention = channel.mention if channel else f"`#{ch_id}` (не в кэше)"
             lines.append(f"• {ch_mention} — {u_name} | Посл. активность: `{last_act}`")
 
         embed.description = "\n".join(lines[:25])
-        await ctx.send(embed=embed)
+        await _safe_send_interaction(interaction, embed=embed)
+
+    @commands.hybrid_command(name="ticket_duty", description="Установить свою доступность для назначения на тикеты")
+    @commands.guild_only()
+    @app_commands.choices(state=[
+        app_commands.Choice(name="На смене — получать тикеты в приоритете", value="active"),
+        app_commands.Choice(name="Пауза — не получать новые назначения", value="pause"),
+        app_commands.Choice(name="Обычная очередь", value="auto"),
+    ])
+    async def ticket_duty_cmd(self, ctx: commands.Context, state: Optional[str] = None):
+        guild = ctx.guild
+        if guild is None or not isinstance(ctx.author, discord.Member):
+            return await ctx.send("Настройка смены доступна персоналу на сервере.", ephemeral=True)
+        if not is_mod_or_admin(ctx):
+            raw = await _async_db_call(self.db.get_setting, _topics_key(guild.id))
+            role_ids = {role.id for role in ctx.author.roles}
+            if not any(topic.get("role_id") in role_ids for topic in _topic_menu(raw).values()):
+                return await ctx.send("Настройка смены доступна только сотрудникам поддержки.", ephemeral=True)
+
+        labels = {"active": "На смене", "pause": "Пауза", "auto": "Обычная очередь"}
+        if state is not None and state not in labels:
+            return await ctx.send("Укажите `active`, `pause` или `auto`.", ephemeral=True)
+        if ctx.interaction:
+            await ctx.defer(ephemeral=True)
+        member_key = str(ctx.author.id)
+        async with _STAFF_ASSIGN_LOCK:
+            history = await _get_staff_rotation(self.db, guild.id)
+            duty = history.setdefault("duty", {})
+            if state is not None:
+                if state == "auto":
+                    duty.pop(member_key, None)
+                else:
+                    duty[member_key] = state
+                await _async_db_call(self.db.set_setting, _staff_rotation_key(guild.id), json.dumps(history))
+            current = duty.get(member_key, "auto")
+        await ctx.send(f"Ваша смена в тикетах: **{labels[current]}**.", ephemeral=True)
 
     # --- БЛОКИРОВКА СОЗДАНИЯ ТИКЕТОВ (TICKETBAN) ---
     @commands.hybrid_command(name="ticketban", aliases=["тикетбан", "чстикетов"], description="Запретить пользователю создавать тикеты")

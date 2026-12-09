@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from enum import Enum
 
 
 _TIMED_COMMANDS = {'ban': 'tempban', 'banip': 'tempipban', 'mute': 'tempmute', 'muteip': 'tempipmute'}
@@ -16,6 +17,12 @@ _UNITS = {
 }
 _DURATION_TOKEN = re.compile(r'([0-9]{1,6}(?:[.,][0-9]{1,3})?)\s*([a-zа-я]+)')
 _DURATION_HINT = 'Некорректный срок. Используйте, например, `7d`, `12h`, `30m`, `2w` или `навсегда`.'
+
+
+class PunishmentDispatch(Enum):
+    SENT = 'Команда отправлена'
+    REJECTED = 'Отправка отклонена'
+    UNKNOWN = 'Отправка не подтверждена'
 
 
 @dataclass(frozen=True)

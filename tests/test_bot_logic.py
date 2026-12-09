@@ -11,7 +11,76 @@ from cogs.security import AltActionView, check_ip_intel
 
 
 class BridgeLogicTests(unittest.TestCase):
-    def test_mspt_alert_requires_sustained_degradation(self):
+    def test_websocket_keeps_connection_when_host_has_port(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from aiohttp.web_request import BaseRequest
+        from unittest.mock import AsyncMock, Mock, patch
+        from yarl import URL
+        from config import Config
+
+        async def scenario():
+            bridge = BridgeCog.__new__(BridgeCog)
+            bridge._sockets_lock = asyncio.Lock()
+            bridge.active_sockets = set()
+            bridge._socket_meta = {}
+            bridge._socket_stats = {}
+            bridge._disconnect_history = []
+            bridge._background_tasks = set()
+            bridge.pending_queries = {}
+            bridge.maintenance_enabled = False
+            bridge.bot = Mock()
+            bridge.sync_staff_to_minecraft = AsyncMock()
+            bridge.ensure_season3_synced = AsyncMock()
+            bridge.update_bot_presence = AsyncMock()
+            bridge._recompute_stats = Mock()
+            app = web.Application()
+            app.router.add_get('/ws', bridge.websocket_handler)
+
+            # Older aiohttp versions fail to construct request.url for a normal Host with a port.
+            def legacy_url(request):
+                return URL.build(scheme=request.scheme, host=request.host)
+
+            with patch.object(BaseRequest, 'url', property(legacy_url)), patch.object(Config, 'BRIDGE_SECRET', 'fixture-secret'):
+                async with TestClient(TestServer(app)) as client:
+                    headers = {'Authorization': 'Bearer fixture-secret'}
+                    socket = await client.ws_connect('/ws', headers=headers)
+                    await socket.send_json({'type': 'handshake', 'server_id': 'test', 'protocol_version': 1})
+                    response = await socket.receive_json(timeout=2)
+                    self.assertEqual(response['type'], 'bridge_capabilities')
+                    meta = next(iter(bridge._socket_meta.values()))
+                    self.assertEqual((meta['server_id'], meta['port']), ('test', client.server.port))
+
+                    async with client.get('/ws', headers=headers) as http_response:
+                        self.assertEqual(http_response.status, 400)
+                    await socket.send_json({'type': 'ping', 'time': 123})
+                    self.assertEqual(await socket.receive_json(timeout=2), {'type': 'pong', 'timestamp': 123})
+                    self.assertEqual(len(bridge.active_sockets), 1)
+                    pending = asyncio.create_task(bridge.query_minecraft({"type": "query_status"}, timeout=30))
+                    self.assertEqual((await socket.receive_json(timeout=2))["type"], "query_status")
+                    await socket.close()
+                    self.assertIsNone(await asyncio.wait_for(pending, timeout=2))
+                    self.assertFalse(bridge.pending_queries)
+                self.assertFalse(bridge.active_sockets)
+                self.assertFalse(bridge._socket_meta)
+
+        asyncio.run(scenario())
+
+    def test_missing_rules_file_leaves_the_official_link_available(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cogs import server_rules
+        from config import Config
+
+        with TemporaryDirectory() as folder, patch.object(server_rules, 'RULES_FILE', Path(folder) / 'SERVER_RULES.md'):
+            with self.assertLogs(server_rules.logger, level='WARNING'):
+                rules = server_rules._load_rules()
+        self.assertEqual(rules, [])
+        with patch.object(server_rules, 'SERVER_RULES', rules):
+            self.assertIn(Config.RULES_URL, server_rules.build_rules_overview().description)
+
+    def test_mspt_is_recorded_without_performance_alerts(self):
         import discord
         from unittest.mock import AsyncMock, Mock, patch
         from cogs import bridge
@@ -20,18 +89,38 @@ class BridgeLogicTests(unittest.TestCase):
             channel = Mock(spec=discord.TextChannel, send=AsyncMock())
             fake = SimpleNamespace(
                 bot=Mock(get_channel=Mock(return_value=channel)), _socket_stats={},
-                mc_online=0, had_explicit_server_stop=False, last_tps_alert_time=0,
-                _last_performance_sample=0, _degraded_samples=0, _degraded_since=None,
+                mc_online=0, had_explicit_server_stop=False,
             )
             fake._recompute_stats = BridgeCog._recompute_stats.__get__(fake)
             with patch.object(bridge.time, "time") as clock:
                 for index, mspt in enumerate((65, 20, 55, 55, 62)):
                     clock.return_value = 1_000 + 5 * index
-                    await BridgeCog.handle_minecraft_packet(fake, {"type": "stats", "tps": 20, "mspt": mspt})
-                    if index < 4:
-                        channel.send.assert_not_awaited()
-            channel.send.assert_awaited_once()
-            self.assertIn("62.0", channel.send.call_args.kwargs["embed"].description)
+                    await BridgeCog.handle_minecraft_packet(fake, {"type": "stats", "tps": 12, "mspt": mspt})
+            channel.send.assert_not_awaited()
+            self.assertEqual((fake.mc_tps, fake.mc_mspt, fake.last_stats_time), (12, 62, 1_020))
+
+        asyncio.run(scenario())
+
+    def test_cancelled_bridge_send_cleans_pending_query(self):
+        async def scenario():
+            entered = asyncio.Event()
+            bridge = BridgeCog.__new__(BridgeCog)
+            bridge.active_sockets = {object()}
+            bridge.pending_queries = {}
+
+            async def broadcast(_):
+                entered.set()
+                await asyncio.Future()
+
+            bridge.broadcast_packet = broadcast
+            task = asyncio.create_task(bridge.query_minecraft({"type": "query_status"}))
+            await entered.wait()
+            future = next(iter(bridge.pending_queries.values()))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(bridge.pending_queries)
+            self.assertTrue(future.cancelled())
 
         asyncio.run(scenario())
 
@@ -564,16 +653,37 @@ class BridgeLogicTests(unittest.TestCase):
                 os.remove(db_path)
 
     def test_global_slash_command_limit_under_100(self):
-        import os
-        import re
-        count = 0
-        pat = re.compile(r"@(?:commands\.hybrid_command|app_commands\.command)\b")
-        cogs_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cogs")
-        for fn in os.listdir(cogs_dir):
-            if fn.endswith(".py"):
-                with open(os.path.join(cogs_dir, fn), "r", encoding="utf-8") as f:
-                    count += len(pat.findall(f.read()))
-        self.assertLessEqual(count, 98, f"Too many global slash commands ({count} > 98)")
+        import discord
+        from discord.ext import commands
+        from unittest.mock import AsyncMock
+
+        from cogs.giveaways import GiveawaysCog
+        from cogs.info import InfoCog
+        from cogs.logs import LogsCog
+        from cogs.moderation import ModerationCog
+        from cogs.security import SecurityCog
+        from cogs.tickets import TicketsCog
+        from cogs.utility import UtilityCog
+        from cogs.verification import VerificationCog
+
+        async def check_catalog():
+            async with commands.Bot(command_prefix="!", intents=discord.Intents.none(), help_command=None) as bot:
+                for cls in (TicketsCog, InfoCog, ModerationCog, UtilityCog, VerificationCog, LogsCog, BridgeCog, SecurityCog, GiveawaysCog):
+                    cog = cls.__new__(cls)
+                    cog.cog_load = AsyncMock()
+                    cog.cog_unload = AsyncMock()
+                    await bot.add_cog(cog)
+
+                names = {command.name for command in bot.tree.get_commands(type=discord.AppCommandType.chat_input)}
+                self.assertLessEqual(len(names), 98, f"Too many global slash commands ({len(names)} > 98)")
+                for name in ("world", "tps", "time"):
+                    self.assertNotIn(name, names)
+                    self.assertIsNotNone(bot.get_command(name))
+                for name in ("mbanip", "munbanip", "mmuteip", "munmuteip", "db_backup", "rules_sync", "remind", "ticket_duty"):
+                    self.assertIn(name, names)
+                    self.assertIsNotNone(bot.get_command(name))
+
+        asyncio.run(check_catalog())
 
     def test_ticket_modals_random_staff_and_log_channel(self):
         async def _run():
@@ -626,6 +736,7 @@ class BridgeLogicTests(unittest.TestCase):
             import discord
             from unittest.mock import AsyncMock, MagicMock
             from cogs.bridge import BridgeCog
+            from cogs.mc_punishments import PunishmentDispatch
             from cogs.tickets import TicketsCog
 
             # 1. db_backup_cmd rejects non-admin mod
@@ -662,7 +773,7 @@ class BridgeLogicTests(unittest.TestCase):
             ctx2_ok.guild = ctx2.guild
             ctx2_ok.interaction = None
             ctx2_ok.send = AsyncMock()
-            bridge._send_pterodactyl_command = AsyncMock(return_value=(True, ""))
+            bridge._send_pterodactyl_command = AsyncMock(return_value=(PunishmentDispatch.SENT, ""))
             bridge.db.get_linked_uuid = MagicMock(return_value=None)
             await bridge._run_mc_punishment(ctx2_ok, "ban", "Minecraft • Бан игрока", "Steve", "1d читы")
             bridge._send_pterodactyl_command.assert_awaited_once_with("tempban Steve 1d -- читы")
@@ -731,6 +842,75 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
         editor = tickets.EditTicketTopicModal(None, "store", raw, topics)
         self.assertEqual(len(editor.to_components()), 4)
 
+    async def test_builtin_topic_editor_shows_standard_questions_and_preserves_radio_options(self):
+        import discord
+        from unittest.mock import AsyncMock, patch
+        from cogs import tickets
+
+        topics = tickets._topic_menu(None)
+        for key in tickets.TICKET_TOPICS:
+            standard = [item.text for item in tickets.build_ticket_modal(key, None, None).children
+                        if isinstance(item, discord.ui.Label)]
+            editor = tickets.EditTicketTopicModal(None, key, None, topics)
+            self.assertEqual(editor.questions.default.splitlines(), standard)
+            self.assertLessEqual(len(standard), 5)
+
+        editor = tickets.EditTicketTopicModal(None, "help", None, topics)
+        editor.title_input._value = editor.title_input.default
+        editor.position._value = editor.position.default
+        editor.role._value = editor.role.default
+        questions = editor.standard_questions[1:]
+        editor.questions._value = "\n".join(questions)
+        interaction = SimpleNamespace(guild=SimpleNamespace(id=7), guild_id=7, user=SimpleNamespace(id=1),
+                                      permissions=SimpleNamespace(administrator=True))
+        with patch.object(tickets, "_safe_send_interaction", new_callable=AsyncMock) as send:
+            await editor.on_submit(interaction)
+        configured = tickets._topic_menu(send.await_args.kwargs["view"].saved)["help"]
+        modal = tickets.ConfiguredTicketModal(None, None, "help", configured)
+        self.assertEqual([question for question, _ in modal.fields], questions)
+        self.assertIsInstance(modal.fields[0][1].component, discord.ui.RadioGroup)
+        self.assertLessEqual(len(modal.to_components()), 5)
+
+    async def test_opening_ping_uses_only_owner_and_configured_roles(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        owner = SimpleNamespace(id=90, mention="<@&90>", is_default=lambda: False)
+        topic = SimpleNamespace(id=91, mention="<@&91>", is_default=lambda: False)
+        member = SimpleNamespace(id=20, mention="<@20>")
+        guild = SimpleNamespace(get_role={90: owner, 91: topic}.get)
+        thread = SimpleNamespace(send=AsyncMock())
+        settings = {"ticket_ping_role_ids:help": "91,90,92", "ticket_topic:30": "help"}
+        db = Mock(get_setting=Mock(side_effect=settings.get))
+        with patch.object(tickets.Config, "TICKET_SUPERVISOR_ROLE_ID", 90):
+            await tickets._send_ticket_ping(thread, guild, db, "help", [member], include_owner=True)
+        args, kwargs = thread.send.await_args
+        self.assertEqual(args[0], "<@20> <@&90> <@&91>")
+        self.assertEqual(kwargs["allowed_mentions"].to_dict(), {"users": [20], "roles": [90, 91], "parse": []})
+        self.assertEqual(await tickets._ticket_topic_for_ping(db, 7, 30, "Переименованная тема"), "help")
+        self.assertEqual(await tickets._ticket_topic_for_ping(db, 7, 31, "Помощь (Вопрос)"), "help")
+        settings["ticket_ping_role_ids:help"] = "90"
+        await tickets._send_ticket_ping(thread, guild, db, "help", [member], text="Напоминание")
+        args, kwargs = thread.send.await_args
+        self.assertEqual(args[0], "<@20> <@&90>\nНапоминание")
+        self.assertEqual(kwargs["allowed_mentions"].to_dict()["roles"], [90])
+
+    async def test_ping_menu_includes_custom_topics_at_discord_limit(self):
+        import json
+        from unittest.mock import Mock
+        from cogs import tickets
+
+        custom_topics = {f"custom_{index}": {"label": f"Тема {index}", "desc": "Описание"}
+                         for index in range(25 - len(tickets.TICKET_TOPICS))}
+        db = Mock(get_setting=Mock(side_effect={"ticket_topics:7": json.dumps({"topics": custom_topics})}.get))
+        guild = SimpleNamespace(id=7, get_role=lambda role_id: None)
+        view = tickets.TicketPingConfigView(db, guild, author_id=9)
+        self.assertEqual(len(view.topic_select.options), 25)
+        self.assertTrue(any(option.value == "custom_0" for option in view.topic_select.options))
+        view.selected_topic = "custom_0"
+        view.sync_options()
+        self.assertIn("Выбрано: **Тема 0**", view.build_embed().description)
+
     async def test_alerts_are_deduplicated_in_the_configured_channel(self):
         import discord
         from unittest.mock import AsyncMock, Mock, patch
@@ -766,15 +946,18 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
         from cogs import tickets
 
         db = Mock()
+        db.get_all_active_tickets.return_value = [(40, 20, "Игрок", "12:00", "11:00")]
         db.get_ticket_history.return_value = [{"ticket_num": 1}]
         db.get_user_tickets.return_value = [{"ticket_num": 1, "user_id": 20, "status": "closed"}]
         guild = Mock(get_member=Mock(return_value=SimpleNamespace(name="Игрок")))
-        cog = SimpleNamespace(db=db)
-        for command, kwargs in (
+        cog = SimpleNamespace(db=db, bot=SimpleNamespace(get_channel=lambda channel_id: None))
+        cases = (
+            (tickets.TicketsCog.history_cmd, {}),
             (tickets.TicketsCog.ticket_history_cmd, {}),
             (tickets.TicketsCog.user_tickets_cmd, {"user": "20"}),
-        ):
-            with self.subTest(command=command.name):
+        )
+        for command, kwargs in cases:
+            with self.subTest(command=command.name), patch.object(tickets, "is_mod_or_admin", return_value=True):
                 ctx = SimpleNamespace(interaction=None, send=AsyncMock())
                 await command.callback(cog, ctx, **kwargs)
                 self.assertIn(f"/{command.name}", ctx.send.call_args.args[0])
@@ -782,10 +965,8 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         db.get_ticket_history.assert_not_called()
         db.get_user_tickets.assert_not_called()
-        for command, kwargs in (
-            (tickets.TicketsCog.ticket_history_cmd, {}),
-            (tickets.TicketsCog.user_tickets_cmd, {"user": "20"}),
-        ):
+        db.get_all_active_tickets.assert_not_called()
+        for command, kwargs in cases:
             with self.subTest(command=command.name), patch.object(tickets, "is_mod_or_admin", return_value=True):
                 response = SimpleNamespace(is_done=Mock(side_effect=[False, True]), defer=AsyncMock())
                 followup = SimpleNamespace(send=AsyncMock())
@@ -796,6 +977,24 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(followup.send.call_args.kwargs["ephemeral"], True)
                 self.assertIn("embed", followup.send.call_args.kwargs)
                 ctx.send.assert_not_awaited()
+
+    async def test_ticket_duty_updates_only_the_callers_state(self):
+        import discord
+        import json
+        from unittest.mock import AsyncMock, Mock, patch
+        from cogs import tickets
+
+        saved = {"ticket_staff_rotation:5": json.dumps({"mod": {"7": 2}, "duty": {"8": "active"}})}
+        db = Mock(get_setting=Mock(side_effect=saved.get), set_setting=Mock(side_effect=saved.__setitem__))
+        cog = SimpleNamespace(db=db)
+        context = SimpleNamespace(guild=SimpleNamespace(id=5), author=Mock(spec=discord.Member, id=7),
+                                  interaction=None, send=AsyncMock())
+        with patch.object(tickets, "is_mod_or_admin", return_value=True):
+            await tickets.TicketsCog.ticket_duty_cmd.callback(cog, context, "pause")
+            state = json.loads(saved["ticket_staff_rotation:5"])
+            self.assertEqual(state, {"mod": {"7": 2}, "duty": {"7": "pause", "8": "active"}})
+            await tickets.TicketsCog.ticket_duty_cmd.callback(cog, context, "auto")
+            self.assertEqual(json.loads(saved["ticket_staff_rotation:5"])["duty"], {"8": "active"})
 
     async def test_close_failures_do_not_publish_success(self):
         import discord
@@ -903,30 +1102,37 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("<#30>", result)
 
     async def test_ticket_creation_compensates_db_or_author_membership_failure(self):
+        import json
         import discord
         import sqlite3
         from unittest.mock import AsyncMock, Mock, patch
         from cogs import tickets
 
         forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions")
-        guild = SimpleNamespace(id=2, icon=None, me=None)
+        guild = SimpleNamespace(id=2, icon=None, me=None, get_role=lambda role_id: None)
         user = SimpleNamespace(id=20, name="Player", display_name="Player", mention="<@20>", display_avatar=SimpleNamespace(url="https://example.com/avatar"))
-        for stage in ("db", "join", "success"):
+        moderator = SimpleNamespace(id=21, mention="<@21>")
+        for stage in ("db", "starter", "join", "success"):
             with self.subTest(stage=stage):
                 thread = Mock(id=30, mention="<#30>")
-                thread.add_user = AsyncMock(side_effect=forbidden if stage == "join" else None)
-                thread.send = AsyncMock(return_value=SimpleNamespace(pin=AsyncMock()))
+                async def add_user(member):
+                    if stage == "join" and member is user:
+                        raise forbidden
+
+                thread.add_user = AsyncMock(side_effect=add_user)
+                thread.send = AsyncMock(return_value=SimpleNamespace(pin=AsyncMock()), side_effect=forbidden if stage == "starter" else None)
                 thread.delete = AsyncMock()
                 parent = Mock(spec=discord.TextChannel, create_thread=AsyncMock(return_value=thread))
                 parent.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages_in_threads=True)
                 parent.id = 5
-                db = Mock(get_next_ticket_number=Mock(return_value=1), get_setting=Mock(return_value=None))
+                db = Mock(get_next_ticket_number=Mock(return_value=1), get_setting=Mock(return_value=None),
+                          get_staff_open_ticket_counts=Mock(return_value={}))
                 if stage == "db":
                     db.save_ticket.side_effect = sqlite3.OperationalError("disk I/O error")
                 with (
                     patch.object(tickets, "_check_user_can_create_ticket", return_value=None),
                     patch.object(tickets, "get_or_create_spec_role", return_value=None),
-                    patch.object(tickets, "_staff_pools", return_value=([], [])),
+                    patch.object(tickets, "_staff_pools", return_value=([moderator], [])),
                     patch.object(tickets, "alert_ticket_issue") as alert_issue,
                 ):
                     if stage == "success":
@@ -936,13 +1142,15 @@ class TicketRegressionTests(unittest.IsolatedAsyncioTestCase):
                             created, _ = await tickets.create_ticket_channel(guild, user, db, parent)
                 if stage == "success":
                     self.assertIs(created, thread)
-                    thread.add_user.assert_awaited_once_with(user)
+                    self.assertEqual([call.args[0] for call in thread.add_user.await_args_list], [moderator, user])
+                    self.assertEqual(json.loads(db.set_setting.call_args.args[1])["mod"], {"21": 1})
                     thread.delete.assert_not_awaited()
                     db.delete_ticket.assert_not_called()
                 else:
                     self.assertIsNone(created)
                     thread.delete.assert_awaited_once()
                     db.delete_ticket.assert_called_once_with(30)
+                    db.set_setting.assert_not_called()
                     if stage == "join":
                         alert_issue.assert_awaited_once()
 
@@ -1011,11 +1219,12 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         import discord
         from unittest.mock import AsyncMock, Mock, patch
         from cogs import bridge
+        from cogs.mc_punishments import PunishmentDispatch
 
         cog = bridge.BridgeCog.__new__(bridge.BridgeCog)
         cog.bot = Mock()
         cog.db = Mock()
-        cog._send_pterodactyl_command = AsyncMock(return_value=(True, ''))
+        cog._send_pterodactyl_command = AsyncMock(return_value=(PunishmentDispatch.SENT, ''))
         member = Mock(spec=discord.Member, id=12, mention='<@12>')
         member.guild_permissions.administrator = True
         ctx = SimpleNamespace(author=member, guild=None, interaction=None, send=AsyncMock())
@@ -1028,6 +1237,7 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cog._send_pterodactyl_command.await_args.args, (f'{expected} Steve 7d -- п. 3.4',))
                 fields = {field.name: field.value for field in ctx.send.await_args.kwargs['embed'].fields}
                 self.assertEqual((fields['Срок'], fields['Причина']), ('7d', 'п. 3.4'))
+                self.assertIn('выполнение в Minecraft не подтверждено', ctx.send.await_args.kwargs['embed'].description)
             count = cog._send_pterodactyl_command.await_count
             await bridge.BridgeCog.mbanip_cmd.callback(cog, ctx, 'Steve', reason='0d причина')
             self.assertEqual(cog._send_pterodactyl_command.await_count, count)
@@ -1040,6 +1250,11 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cog._send_pterodactyl_command.await_args.args, ('ipban Steve duration:permanent -- п. 3.4',))
             await bridge.BridgeCog.munban_cmd.callback(cog, ctx, 'Steve', reason='7d прошло')
             self.assertEqual(cog._send_pterodactyl_command.await_args.args, ('unban Steve -- 7d прошло',))
+            for status in (PunishmentDispatch.REJECTED, PunishmentDispatch.UNKNOWN):
+                cog._send_pterodactyl_command.return_value = (status, 'Пример ответа')
+                await bridge.BridgeCog.mbanip_cmd.callback(cog, ctx, 'Steve', reason='7d п. 3.4')
+                self.assertIn(status.value, ctx.send.await_args.args[0])
+                self.assertTrue(ctx.send.await_args.kwargs['ephemeral'])
 
     async def test_rule_search_uses_current_numbering_and_shared_penalties(self):
         from cogs.server_rules import SERVER_RULES, RulesSearchView, find_rules
@@ -1054,32 +1269,27 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['id'] for r in find_rules('2.6', SERVER_RULES)], ['2.6', '2.6.1', '2.6.2', '2.6.3'])
         self.assertTrue(find_rules('апелляция', SERVER_RULES))
 
-    async def test_initial_staff_rotation_is_balanced_and_stored(self):
-        import json
-        import discord
-        from unittest.mock import AsyncMock, Mock, patch
-        from cogs import tickets
+    async def test_initial_staff_rotation_is_balanced_and_respects_duty(self):
+        from cogs.ticket_lifecycle import choose_staff_rotation, record_staff_rotation
 
         def staff(*ids):
-            return [SimpleNamespace(id=member_id, status=discord.Status.online) for member_id in ids]
+            return [SimpleNamespace(id=member_id) for member_id in ids]
 
         mods, helpers = staff(11, 12, 13), staff(21, 22, 23)
-        settings = {}
-        db = Mock(get_setting=Mock(side_effect=settings.get), set_setting=Mock(side_effect=settings.__setitem__),
-                  get_staff_open_ticket_counts=Mock(return_value={}))
-        guild = SimpleNamespace(id=7)
-        thread = SimpleNamespace(add_user=AsyncMock())
-        with patch.object(tickets, '_staff_pools', return_value=(mods, helpers)):
-            pairs = await asyncio.gather(*[
-                tickets._assign_initial_staff(guild, db, thread, None, None, 5, 0) for _ in range(9)
-            ])
-        actual = [(mod.id, helper.id) for mod, helper in pairs]
+        state = {}
+        actual = []
+        for _ in range(9):
+            mod, helper = choose_staff_rotation(mods, helpers, {}, state)
+            actual.append((mod.id, helper.id))
+            record_staff_rotation(state, mod, helper)
         self.assertTrue(all(left != right for left, right in zip(actual, actual[1:])))
         self.assertGreaterEqual(len(set(actual)), 6)
-        state = json.loads(settings['ticket_staff_rotation:7'])
         self.assertEqual(list(state['mod'].values()), [3, 3, 3])
         self.assertEqual(list(state['helper'].values()), [3, 3, 3])
-        self.assertEqual(thread.add_user.await_count, 18)
+        state['duty'] = {'12': 'active', '23': 'pause'}
+        mod, helper = choose_staff_rotation(mods, helpers, {}, state)
+        self.assertEqual(mod.id, 12)
+        self.assertNotEqual(helper.id, 23)
 
     async def test_welcome_is_a_text_embed_after_screening_and_can_be_disabled(self):
         import discord
@@ -1091,7 +1301,7 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         cog.db = Mock(get_setting=Mock(return_value=None), claim_member_event=Mock(side_effect=[True, False]))
         channel = Mock(spec=discord.TextChannel, send=AsyncMock())
         guild = SimpleNamespace(id=7, get_channel=Mock(return_value=channel))
-        member = SimpleNamespace(guild=guild, id=8, mention="<@8>", bot=False, pending=True)
+        member = SimpleNamespace(guild=guild, id=8, display_name="Новый игрок", mention="<@8>", bot=False, pending=True)
         await cog._send_welcome(member)
         channel.send.assert_not_awaited()
         verified = SimpleNamespace(**{**vars(member), "pending": False})
@@ -1100,7 +1310,8 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         channel.send.assert_awaited_once()
         embed = channel.send.call_args.kwargs["embed"]
         self.assertEqual(embed.colour.value, Colors.DARK)
-        self.assertIn("<@8>", embed.description)
+        self.assertIn("Новый игрок", embed.description)
+        self.assertNotIn("<@8>", embed.description)
         self.assertIsNone(embed.image.url)
         self.assertNotIn("view", channel.send.call_args.kwargs)
         cog.db.get_setting.return_value = "0"
@@ -1119,10 +1330,15 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         cog.db = Mock(get_setting=Mock(side_effect=state.get))
         channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=7), send=AsyncMock())
         cog._resolve_channel = AsyncMock(return_value=channel)
-        dangerous = {"operator": "Moderator", "command": "/irp restore", "category": "dangerous"}
+        dangerous = {"operator": "Moderator", "command": "/irp restore", "category": "dangerous",
+                     "position": {"world": "world_nether", "x": -15, "y": 64, "z": 123}}
         await cog.handle_admin_perm_alert(dangerous)
         cog._resolve_channel.assert_awaited_once_with(Config.MC_DANGEROUS_LOG_CHANNEL_ID)
         self.assertEqual(channel.send.call_args.kwargs["embed"].colour.value, Colors.GREEN)
+        position = channel.send.call_args.kwargs["embed"].fields[0]
+        self.assertEqual(position.name, "Позиция исполнителя")
+        self.assertIn("world_nether", position.value)
+        self.assertIn("X: `-15`", position.value)
 
         state["log_enabled:7:dangerous"] = "0"
         await cog.handle_admin_perm_alert(dangerous)

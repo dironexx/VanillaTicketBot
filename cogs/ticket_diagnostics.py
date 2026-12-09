@@ -18,7 +18,6 @@ _parent_permissions = {
     "send_messages_in_threads": "Отправлять сообщения в ветках",
     "read_message_history": "Читать историю сообщений",
     "manage_threads": "Управлять ветками (закрытие и обслуживание)",
-    "manage_messages": "Управлять сообщениями (удаление системных уведомлений)",
     "manage_roles": "Управлять правами канала (доступ роли создателя)",
 }
 
@@ -61,6 +60,8 @@ def ticket_diagnostics_text(guild: discord.Guild | None, db) -> str:
             access = parent.permissions_for(creator)
             if not (access.view_channel and access.manage_threads and access.read_message_history):
                 lines.append(f"{creator.mention}: проверьте просмотр канала, историю и управление ветками в {parent.mention}.")
+            if not creator.mentionable and not perms.mention_everyone:
+                lines.append(f"{creator.mention}: для пинга разрешите упоминание роли или дайте боту право упоминать все роли в {parent.mention}.")
     else:
         lines.append("Канал `PANEL_CHANNEL_ID` не найден: нельзя проверить создание и добавление в ветки.")
 

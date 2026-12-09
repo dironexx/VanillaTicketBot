@@ -136,14 +136,15 @@ public class ChatBridgeListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerCommandAudit(PlayerCommandPreprocessEvent event) {
-        this.auditCommand(event.getPlayer().getName(), event.getMessage());
+        Player player = event.getPlayer();
+        this.auditCommand(player.getName(), event.getMessage(), player);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onServerCommand(ServerCommandEvent event) {
         String msg = event.getCommand().trim();
         String lower = msg.toLowerCase(Locale.ROOT);
-        this.auditCommand(event.getSender().getName(), msg);
+        this.auditCommand(event.getSender().getName(), msg, null);
         if (lower.equals("whitelist on") || lower.equals("/whitelist on")) {
             this.sendToBridge("{\"type\":\"whitelist_status\",\"enabled\":true,\"reason\":\"Технические работы на сервере\"}");
         } else if (lower.equals("whitelist off") || lower.equals("/whitelist off")) {
@@ -151,12 +152,19 @@ public class ChatBridgeListener implements Listener {
         }
     }
 
-    private void auditCommand(String operator, String rawCommand) {
+    private void auditCommand(String operator, String rawCommand, Player player) {
         String command = rawCommand.strip();
         String category = CommandAudit.category(command, this.plugin.getConfig().getStringList("audit.dangerous-commands"));
         if (category != null) {
             String displayed = command.startsWith("/") ? command : "/" + command;
-            this.sendToBridge(BridgePackets.encode(new BridgePackets.AdminCommand(operator, displayed, category)));
+            BridgePackets.CommandPosition position = null;
+            if (player != null && category.equals("dangerous")) {
+                Location location = player.getLocation();
+                position = new BridgePackets.CommandPosition(
+                        player.getWorld().getName(), location.getBlockX(), location.getBlockY(), location.getBlockZ()
+                );
+            }
+            this.sendToBridge(BridgePackets.encode(new BridgePackets.AdminCommand(operator, displayed, category, position)));
         }
     }
 

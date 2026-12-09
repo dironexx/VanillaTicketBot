@@ -19,7 +19,7 @@ from discord.ext import commands, tasks
 
 from config import Config
 from cogs.log_settings import log_enabled
-from cogs.mc_punishments import ConsolePunishment, build_console_punishment
+from cogs.mc_punishments import ConsolePunishment, PunishmentDispatch, build_console_punishment
 from database import DatabaseManager, MSK, get_msk_now_str
 from design import AG, Colors
 
@@ -208,10 +208,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         # Мониторинг, алерты и техработы
         self.was_connected: bool = False
-        self.last_tps_alert_time: float = 0.0
-        self._degraded_samples = 0
-        self._last_performance_sample = 0.0
-        self._degraded_since = None
         self.last_offline_alert_time: float = 0.0
         self.maintenance_enabled: bool = False
         self.maintenance_reason: str = "Технические работы"
@@ -381,13 +377,25 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         packet["query_id"] = query_id
         fut = asyncio.get_running_loop().create_future()
         self.pending_queries[query_id] = fut
-        await self.broadcast_packet(packet)
         try:
+            await self.broadcast_packet(packet)
             return await asyncio.wait_for(fut, timeout=timeout)
-        except (asyncio.TimeoutError, Exception):
+        except asyncio.TimeoutError:
+            return None
+        except Exception as err:
+            logger.debug("Не удалось отправить запрос к Minecraft: %s", err)
             return None
         finally:
             self.pending_queries.pop(query_id, None)
+            if not fut.done():
+                fut.cancel()
+
+    def _finish_pending_queries(self) -> None:
+        pending = list(self.pending_queries.values())
+        self.pending_queries.clear()
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
 
     async def health_handler(self, request: web.Request) -> web.Response:
         now = time.time()
@@ -461,6 +469,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         async with self._sockets_lock:
             sockets_to_close = list(self.active_sockets)
             self.active_sockets.clear()
+            self._finish_pending_queries()
         for ws in sockets_to_close:
             try:
                 await ws.close()
@@ -581,6 +590,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                     sockets_to_remove.add(ws)
             if sockets_to_remove:
                 self.active_sockets.difference_update(sockets_to_remove)
+                if not self.active_sockets:
+                    self._finish_pending_queries()
 
     # --- WEBSOCKET HANDLER ---
     async def websocket_handler(self, request: web.Request) -> web.WebSocketResponse:
@@ -589,17 +600,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         if not secret or not token or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
             logger.warning("Попытка подключения к мосту с неверным токеном от %s", request.remote)
             return web.Response(status=401, text="Unauthorized: Invalid token")
-
-        # Принудительно очищаем и закрываем старые сокеты, предотвращая задваивание сообщений
-        async with self._sockets_lock:
-            old_sockets = list(self.active_sockets)
-            self.active_sockets.clear()
-        for old_ws in old_sockets:
-            try:
-                if not old_ws.closed:
-                    await old_ws.close()
-            except Exception:
-                pass
 
         # heartbeat=60.0 (pong_timeout=30с) переживает краткие фризы сервера и NAT без ложных обрывов
         # receive_timeout=None предотвращает обрыв при временном молчании сервера
@@ -610,58 +610,72 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         )
         await ws.prepare(request)
 
-        async with self._sockets_lock:
-            self.active_sockets.add(ws)
-        self.was_connected = True
         client_ip = (
             request.headers.get("CF-Connecting-IP")
             or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
             or request.remote
         )
         sid = id(ws)
-        now_conn = time.time()
-        self._socket_meta[sid] = {
-            "server_id": "pending",
-            "ws_url": "",
-            "remote_ip": str(client_ip or "unknown"),
-            "port": request.url.port or Config.BRIDGE_PORT,
-            "connected_at": now_conn,
-            "last_packet_at": now_conn,
-            "last_packet_type": "connect",
-            "packets_rx": 0,
-            "last_rtt_ms": None,
-            "client_disconnect_reason": "",
-        }
-        logger.info(f"Minecraft сервер успешно подключился к мосту ({Config.SERVER_IP} / {client_ip})")
-
-        # Если на боте активен режим техработ, сразу передаем его серверу
-        if self.maintenance_enabled:
-            init_maint = {"type": "maintenance", "enabled": True, "reason": self.maintenance_reason}
-            try:
-                await ws.send_str(json.dumps(init_maint, ensure_ascii=False))
-            except Exception as suppressed_exc:
-                logger.debug("Bridge non-fatal operation suppressed: %s", suppressed_exc)
-
-        self.create_tracked_task(self.sync_staff_to_minecraft())
-
-        if getattr(self, "was_restarting", False):
-            self.was_restarting = False
-            self.maintenance_enabled = False
-            self.create_tracked_task(self.update_bot_presence())
-            self.create_tracked_task(self.notify_maintenance_open())
-            events_ch = self.get_events_channel()
-            if events_ch:
-                embed = AG.embed(
-                    title="Сервер успешно перезапущен • Vanilla Land",
-                    description=(
-                        "Сервер завершил перезагрузку и снова онлайн.\n"
-                        "Вход открыт для всех желающих. Приятной игры на **Vanilla Land**."
-                    ),
-                    color=Colors.GREEN,
-                )
-                self.create_tracked_task(events_ch.send(embed=embed))
-
         try:
+            transport = request.transport
+            local_address = transport.get_extra_info("sockname") if transport is not None else None
+            port = local_address[1] if isinstance(local_address, tuple) else Config.BRIDGE_PORT
+            now_conn = time.time()
+            self._socket_meta[sid] = {
+                "server_id": "pending",
+                "ws_url": "",
+                "remote_ip": str(client_ip or "unknown"),
+                "port": port,
+                "connected_at": now_conn,
+                "last_packet_at": now_conn,
+                "last_packet_type": "connect",
+                "packets_rx": 0,
+                "last_rtt_ms": None,
+                "client_disconnect_reason": "",
+            }
+
+            # Обычный HTTP-запрос не заменяет рабочее подключение: сначала нужен успешный upgrade.
+            async with self._sockets_lock:
+                old_sockets = list(self.active_sockets)
+                self.active_sockets.clear()
+                self.active_sockets.add(ws)
+                if old_sockets:
+                    self._finish_pending_queries()
+            self.was_connected = True
+            for old_ws in old_sockets:
+                if not old_ws.closed:
+                    try:
+                        await old_ws.close()
+                    except Exception as close_err:
+                        logger.debug("Не удалось закрыть заменённый сокет моста: %s", close_err)
+            logger.info("Minecraft сервер подключился к мосту (%s / %s)", Config.SERVER_IP, client_ip)
+
+            if self.maintenance_enabled:
+                init_maint = {"type": "maintenance", "enabled": True, "reason": self.maintenance_reason}
+                try:
+                    await ws.send_str(json.dumps(init_maint, ensure_ascii=False))
+                except Exception as suppressed_exc:
+                    logger.debug("Bridge non-fatal operation suppressed: %s", suppressed_exc)
+
+            self.create_tracked_task(self.sync_staff_to_minecraft())
+
+            if getattr(self, "was_restarting", False):
+                self.was_restarting = False
+                self.maintenance_enabled = False
+                self.create_tracked_task(self.update_bot_presence())
+                self.create_tracked_task(self.notify_maintenance_open())
+                events_ch = self.get_events_channel()
+                if events_ch:
+                    embed = AG.embed(
+                        title="Сервер успешно перезапущен • Vanilla Land",
+                        description=(
+                            "Сервер завершил перезагрузку и снова онлайн.\n"
+                            "Вход открыт для всех желающих. Приятной игры на **Vanilla Land**."
+                        ),
+                        color=Colors.GREEN,
+                    )
+                    self.create_tracked_task(events_ch.send(embed=embed))
+
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
@@ -681,6 +695,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         finally:
             async with self._sockets_lock:
                 self.active_sockets.discard(ws)
+                if not self.active_sockets:
+                    self._finish_pending_queries()
             self._socket_stats.pop(sid, None)
             meta = self._socket_meta.pop(sid, None)
             self.last_disconnect_time = time.time()
@@ -705,8 +721,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 self._disconnect_history = self._disconnect_history[-10:]
             self._recompute_stats()
             if not self.active_sockets:
-                self._degraded_samples = 0
-                self._degraded_since = None
                 logger.info("Minecraft сервер отключился от моста (%s).", disc_reason)
                 self.create_tracked_task(self.update_bot_presence())
 
@@ -925,40 +939,6 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
             if online_changed:
                 self.create_tracked_task(self.update_bot_presence())
-
-            # Статистика поступает раз в 5 секунд: один случайный пик не повод для алерта.
-            now = time.time()
-            if now - self._last_performance_sample > 30:
-                self._degraded_samples = 0
-                self._degraded_since = None
-            self._last_performance_sample = now
-            if self.mc_tps < 16.0 or self.mc_mspt >= 50.0:
-                self._degraded_samples += 1
-                if self._degraded_since is None:
-                    self._degraded_since = now
-            else:
-                self._degraded_samples = 0
-                self._degraded_since = None
-            if self._degraded_samples >= 3 and now - self._degraded_since >= 10 and now - self.last_tps_alert_time > 600:
-                self.last_tps_alert_time = now
-                admin_ch = self.bot.get_channel(Config.ADMIN_LOG_CHANNEL_ID) or self.bot.get_channel(Config.LOG_CHANNEL_ID)
-                if admin_ch and isinstance(admin_ch, discord.TextChannel):
-                    embed = discord.Embed(
-                        title="Внимание: устойчивая деградация Minecraft",
-                        description=(
-                            f"**Текущий TPS:** `{self.mc_tps:.2f}` (норма: 20.0)\n"
-                            f"**MSPT:** `{self.mc_mspt:.1f}` (бюджет такта: 50 мс)\n"
-                            f"**Онлайн игроков:** `{self.mc_online} / {self.mc_max}`\n\n"
-                            "На сервере возможна перегрузка или задержки."
-                        ),
-                        color=Colors.YELLOW,
-                        timestamp=datetime.now(timezone.utc),
-                    )
-                    embed.set_footer(text="Vanilla Land • Мониторинг")
-                    try:
-                        await admin_ch.send(embed=embed)
-                    except Exception as e:
-                        logger.error(f"Не удалось отправить TPS алерт: {e}")
 
         # 4. Вход игрока (Красивое уведомление в канал событий)
         elif p_type == "join":
@@ -1315,6 +1295,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                         stale_ws.append(ws)
                 for ws in stale_ws:
                     self.active_sockets.discard(ws)
+                if stale_ws and not self.active_sockets:
+                    self._finish_pending_queries()
             if stale_ws:
                 for ws in stale_ws:
                     try:
@@ -1645,34 +1627,36 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         loop = asyncio.get_running_loop()
         tasks_map: Dict[int, Tuple[str, asyncio.Future, float]] = {}
-        for ws in sockets:
-            sid = id(ws)
-            qid = uuid.uuid4().hex
-            fut = loop.create_future()
-            self.pending_queries[qid] = fut
-            t0 = time.monotonic()
-            tasks_map[sid] = (qid, fut, t0)
-            try:
-                await ws.send_str(json.dumps({"type": "ping_probe", "query_id": qid}))
-            except Exception:
+        try:
+            for ws in sockets:
+                sid = id(ws)
+                qid = uuid.uuid4().hex
+                fut = loop.create_future()
+                self.pending_queries[qid] = fut
+                tasks_map[sid] = (qid, fut, time.monotonic())
+                try:
+                    await ws.send_str(json.dumps({"type": "ping_probe", "query_id": qid}))
+                except Exception:
+                    if not fut.done():
+                        fut.set_result(None)
+
+            for sid, (_, fut, t0) in tasks_map.items():
+                try:
+                    res = await asyncio.wait_for(fut, timeout=timeout)
+                except asyncio.TimeoutError:
+                    res = None
+                if not res:
+                    rtts[sid] = None
+                    continue
+                rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                rtts[sid] = rtt_ms
+                if sid in self._socket_meta:
+                    self._socket_meta[sid]["last_rtt_ms"] = rtt_ms
+        finally:
+            for qid, fut, _ in tasks_map.values():
                 self.pending_queries.pop(qid, None)
                 if not fut.done():
-                    fut.set_result(None)
-
-        for sid, (qid, fut, t0) in tasks_map.items():
-            try:
-                res = await asyncio.wait_for(fut, timeout=timeout)
-                if res:
-                    rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                    rtts[sid] = rtt_ms
-                    if sid in self._socket_meta:
-                        self._socket_meta[sid]["last_rtt_ms"] = rtt_ms
-                else:
-                    rtts[sid] = None
-            except (asyncio.TimeoutError, Exception):
-                rtts[sid] = None
-            finally:
-                self.pending_queries.pop(qid, None)
+                    fut.cancel()
         return rtts
 
     def _build_bridge_status_embed(self, rtts: Dict[int, Optional[float]]) -> discord.Embed:
@@ -1833,12 +1817,22 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         view = BridgeStatusView(self)
         await ctx.send(embed=embed, view=view, ephemeral=True)
 
-    # --- КОМАНДА !db_backup (УПРАВЛЕНИЕ БЭКАПАМИ БАЗЫ ДАННЫХ) ---
-    @commands.command(
+    # --- УПРАВЛЕНИЕ БЭКАПАМИ БАЗЫ ДАННЫХ ---
+    @commands.hybrid_command(
         name="db_backup",
         aliases=["бэкап_бд", "бд_бэкап"],
+        description="Создать, отправить или проверить резервную копию",
     )
     @commands.has_permissions(administrator=True)
+    @app_commands.describe(action="Действие с резервной копией", channel="Канал для автобэкапов при действии channel")
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Создать копию БД", value="now"),
+        app_commands.Choice(name="Показать копии", value="list"),
+        app_commands.Choice(name="Отправить последнюю копию БД", value="send"),
+        app_commands.Choice(name="Настроить канал автобэкапов", value="channel"),
+        app_commands.Choice(name="Создать архив БД и транскриптов", value="full"),
+        app_commands.Choice(name="Проверить восстановление архива", value="verify"),
+    ])
     async def db_backup_cmd(
         self,
         ctx: commands.Context,
@@ -2347,16 +2341,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
                 )
 
 
-    # --- КОМАНДА /time ИЛИ !time (ИГРОВОЕ ВРЕМЯ И ПОГОДА) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !time (ИГРОВОЕ ВРЕМЯ И ПОГОДА) ---
+    @commands.command(
         name="time",
         aliases=["время", "daytime", "mc_time"],
         description="Показать текущее игровое время и погоду на сервере Minecraft",
     )
     async def time_cmd(self, ctx: commands.Context):
-        if ctx.interaction:
-            await ctx.defer()
-
         if not self.active_sockets:
             embed = discord.Embed(
                 title="Сервер оффлайн",
@@ -2424,16 +2415,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed.set_footer(text="Vanilla Land • Мир")
         await ctx.send(embed=embed)
 
-    # --- КОМАНДА /world ИЛИ !world (КРАСИВОЕ СОСТОЯНИЕ МИРА И ФАЗА ЛУНЫ) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !world (СОСТОЯНИЕ МИРА И ФАЗА ЛУНЫ) ---
+    @commands.command(
         name="world",
         aliases=["мир", "мир_инфо", "worldinfo", "mc_world"],
         description="Подробное состояние мира: день, время, погода, фаза луны и TPS",
     )
     async def world_cmd(self, ctx: commands.Context):
-        if ctx.interaction:
-            await ctx.defer()
-
         if not self.active_sockets:
             embed = discord.Embed(
                 title="Сервер оффлайн",
@@ -2573,16 +2561,13 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         embed.set_footer(text=f"Vanilla Land • IP: {Config.SERVER_IP}")
         await ctx.send(embed=embed)
 
-    # --- КОМАНДА /tps ИЛИ !tps (МОНИТОРИНГ НАГРУЗКИ) ---
-    @commands.hybrid_command(
+    # --- КОМАНДА !tps (МОНИТОРИНГ НАГРУЗКИ) ---
+    @commands.command(
         name="tps",
         aliases=["тпс", "нагрузка", "мспт", "производительность", "mspt", "performance", "сервер_нагрузка"],
         description="Подробные показатели нагрузки сервера: TPS, MSPT, ОЗУ",
     )
     async def tps_cmd(self, ctx: commands.Context):
-        if ctx.interaction:
-            await ctx.defer()
-
         connected = len(self.active_sockets) > 0
         if not connected:
             embed = discord.Embed(
@@ -3111,19 +3096,19 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         await ctx.send(embed=embed)
 
     # --- ИГРОВЫЕ КОМАНДЫ НАКАЗАНИЙ ИЗ DISCORD (ПРЕФИКС m) ---
-    async def _send_pterodactyl_command(self, command: str) -> tuple[bool, str]:
+    async def _send_pterodactyl_command(self, command: str) -> tuple[PunishmentDispatch, str]:
         """Отправляет команду в консоль прокси-сервера Velocity через официальный Pterodactyl Client API."""
         ptero_url = (getattr(Config, "PTERODACTYL_URL", "") or os.getenv("PTERODACTYL_URL", "")).strip().rstrip("/")
         ptero_key = (getattr(Config, "PTERODACTYL_API_KEY", "") or os.getenv("PTERODACTYL_API_KEY", "")).strip()
         server_id = (getattr(Config, "PTERODACTYL_PROXY_SERVER_ID", "") or os.getenv("PTERODACTYL_PROXY_SERVER_ID", "")).strip()
 
         if not ptero_url or not ptero_key or not server_id:
-            return False, (
+            return PunishmentDispatch.REJECTED, (
                 "Не настроен Pterodactyl API. Укажите `PTERODACTYL_URL`, `PTERODACTYL_API_KEY` "
                 "и `PTERODACTYL_PROXY_SERVER_ID` в `.env`."
             )
         if ptero_key.startswith("ptla_"):
-            return False, (
+            return PunishmentDispatch.REJECTED, (
                 "Указан Application-ключ (`ptla_...`). Для отправки команд и `/nodes` "
                 "нужен Client API ключ (`ptlc_...` из Account -> API Credentials)."
             )
@@ -3139,15 +3124,17 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(endpoint, json={"command": command}, headers=headers) as resp:
                     if 200 <= resp.status < 300:
-                        return True, ""
+                        return PunishmentDispatch.SENT, ""
                     body = (await resp.text())[:200]
                     logger.warning("Pterodactyl API вернул статус %s: %s", resp.status, body)
                     if resp.status == 403:
-                        return False, "Нет прав на отправку команд в консоль (HTTP 403). Нужен Client-ключ (`ptlc_`) с доступом к консоли."
-                    return False, f"Ошибка Pterodactyl API (HTTP {resp.status}). Проверьте ключ и ID сервера."
+                        return PunishmentDispatch.REJECTED, "Нет прав на отправку в консоль (HTTP 403)."
+                    if 400 <= resp.status < 500 and resp.status != 408:
+                        return PunishmentDispatch.REJECTED, f"Pterodactyl отклонил запрос (HTTP {resp.status})."
+                    return PunishmentDispatch.UNKNOWN, f"Pterodactyl вернул HTTP {resp.status}. Результат в Minecraft неизвестен."
         except Exception as exc:
             logger.error("Ошибка запроса к Pterodactyl API: %s", exc)
-            return False, f"Не удалось подключиться к Pterodactyl API: `{exc}`"
+            return PunishmentDispatch.UNKNOWN, "Не получен ответ от Pterodactyl. Неизвестно, выполнилась ли команда."
 
     async def _run_mc_punishment(
         self,
@@ -3186,9 +3173,9 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
         await self._submit_mc_punishment(punishment, mc_cmd, action_title, interaction.user, interaction.guild, interaction.followup.send)
 
     async def _submit_mc_punishment(self, punishment: ConsolePunishment, mc_cmd: str, action_title: str, actor, guild, send):
-        ok, err_msg = await self._send_pterodactyl_command(punishment.command)
-        if not ok:
-            return await send(err_msg, ephemeral=True)
+        status, detail = await self._send_pterodactyl_command(punishment.command)
+        if status is not PunishmentDispatch.SENT:
+            return await send(f"**{status.value}.** {detail}", ephemeral=True)
 
         clean_target = punishment.target
         is_unpunish = punishment.is_removal
@@ -3198,7 +3185,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         fields = [
             ("IP-адрес" if is_ip else "Игрок", f"`{clean_target}`", True),
-            ("Снял" if is_unpunish else "Выдал", actor.mention, True),
+            ("Запросил", actor.mention, True),
         ]
         if not is_unpunish:
             fields.append(("Срок", punishment.duration or "Бессрочно", True))
@@ -3210,7 +3197,7 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
 
         embed = AG.embed(
             title=action_title,
-            description="Команда отправлена на прокси Minecraft.",
+            description="**Команда отправлена.** Pterodactyl принял запрос; выполнение в Minecraft не подтверждено.",
             color=embed_color,
             thumbnail=thumb_url,
             footer="Vanilla Land • Прокси-модерация",
@@ -3306,7 +3293,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def mban_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "ban", "Minecraft • Бан игрока", target, reason)
 
-    @commands.command(name="mbanip", description="Забанить игрока/IP по IP-адресу на сервере Minecraft")
+    @commands.hybrid_command(name="mbanip", description="Забанить по IP в Minecraft; без параметров откроется форма")
+    @app_commands.describe(target="Ник или IP; оставьте пустым для формы", reason="Срок и причина, например: 7d п. 3.4")
     async def mbanip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "banip", "Minecraft • Бан по IP", target, reason)
 
@@ -3315,7 +3303,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def munban_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "unban", "Minecraft • Разбан игрока", target, reason)
 
-    @commands.command(name="munbanip", description="Снять бан по IP на сервере Minecraft")
+    @commands.hybrid_command(name="munbanip", description="Снять бан по IP в Minecraft; без параметров откроется форма")
+    @app_commands.describe(target="Ник или IP; оставьте пустым для формы", reason="Комментарий к снятию бана")
     async def munbanip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "unbanip", "Minecraft • Разбан по IP", target, reason)
 
@@ -3324,7 +3313,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def mmute_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "mute", "Minecraft • Мут игрока", target, reason)
 
-    @commands.command(name="mmuteip", description="Замутить игрока/IP по IP-адресу на сервере Minecraft")
+    @commands.hybrid_command(name="mmuteip", description="Выдать мут по IP в Minecraft; без параметров откроется форма")
+    @app_commands.describe(target="Ник или IP; оставьте пустым для формы", reason="Срок и причина, например: 30m флуд")
     async def mmuteip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "muteip", "Minecraft • Мут по IP", target, reason)
 
@@ -3333,7 +3323,8 @@ class BridgeCog(commands.Cog, name="Мост Minecraft"):
     async def munmute_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "unmute", "Minecraft • Размут игрока", target, reason)
 
-    @commands.command(name="munmuteip", description="Снять мут по IP на сервере Minecraft")
+    @commands.hybrid_command(name="munmuteip", description="Снять мут по IP в Minecraft; без параметров откроется форма")
+    @app_commands.describe(target="Ник или IP; оставьте пустым для формы", reason="Комментарий к снятию мута")
     async def munmuteip_cmd(self, ctx: commands.Context, target: Optional[str] = None, *, reason: Optional[str] = None):
         await self._handle_mc_punish_cmd(ctx, "unmuteip", "Minecraft • Размут по IP", target, reason)
 

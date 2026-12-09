@@ -732,9 +732,10 @@ class LogsCog(commands.Cog, name="Логирование и Защита"):
             return
         if not await asyncio.to_thread(self.db.claim_member_event, member.id, f"welcome:{member.guild.id}", window_sec=45.0):
             return
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(member.display_name))
         embed = AG.embed(
             title="🌿 Добро пожаловать в Vanilla Land!",
-            description=f"{member.mention}, рады видеть тебя у нас. Осваивайся и приятной игры!",
+            description=f"{name}, рады видеть тебя у нас. Осваивайся и приятной игры!",
             color=Colors.DARK,
             footer=None,
         )

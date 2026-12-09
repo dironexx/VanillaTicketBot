@@ -677,7 +677,7 @@ class DatabaseManager:
         )
         return dict(zip(keys, row))
 
-    def update_ticket_meta(self, dc_channel_id: int, **fields) -> None:
+    def update_ticket_meta(self, dc_channel_id: int, *, topic_key: str | None = None, **fields) -> None:
         allowed = {
             "topic", "assigned_mod_id", "assigned_spec_id", "claimed_by_id",
             "log_message_id", "sla_stage", "staff_replied", "form_summary",
@@ -688,7 +688,12 @@ class DatabaseManager:
         set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
         params = [v for _, v in updates] + [dc_channel_id]
         with self._get_connection() as conn:
-            conn.execute(f"UPDATE active_tickets SET {set_clause} WHERE dc_channel_id = ?", params)
+            updated = conn.execute(f"UPDATE active_tickets SET {set_clause} WHERE dc_channel_id = ?", params)
+            if topic_key and updated.rowcount:
+                conn.execute(
+                    "INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)",
+                    (f"ticket_topic:{dc_channel_id}", topic_key),
+                )
             conn.commit()
 
     def get_ticket_meta(self, dc_channel_id: int) -> Optional[dict]:
@@ -789,6 +794,7 @@ class DatabaseManager:
                     (now_str, closed_by, reason, transcript_file, channel_id)
                 )
             conn.execute("DELETE FROM active_tickets WHERE dc_channel_id = ?", (channel_id,))
+            conn.execute("DELETE FROM bot_settings WHERE key = ?", (f"ticket_topic:{channel_id}",))
             conn.commit()
 
     def delete_ticket(self, channel_id: int):
@@ -799,6 +805,7 @@ class DatabaseManager:
                 (now_str, channel_id)
             )
             conn.execute("DELETE FROM active_tickets WHERE dc_channel_id = ?", (channel_id,))
+            conn.execute("DELETE FROM bot_settings WHERE key = ?", (f"ticket_topic:{channel_id}",))
             conn.commit()
 
     def get_ticket_history(self, limit: int = 50, user_id: Optional[int] = None) -> list[dict]:

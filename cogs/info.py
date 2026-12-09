@@ -15,6 +15,18 @@ from design import AG, Colors, DonateLinkView, RulesLinkView
 from cogs.server_rules import SERVER_RULES, RulesSearchView, build_rules_overview, find_rules
 
 SCHEDULED_POST_CHANNEL_ID = 1472600303051210937
+_HELP_EXCLUDED_COMMANDS = {"world", "tps", "time"}
+_NEW_ADMIN_COMMANDS = (
+    "• `!ticket_topics [код]` — Настроить темы, вопросы и ответственных в тикетах\n"
+    "• `!log_settings [категория on/off]` — Посмотреть и переключить категории журналов\n"
+    "• `!топ_удалить <ник> [сезон]` (`/top_remove`) — Скрыть игрока из топа\n"
+    "• `!топ_вернуть <ник> [сезон]` (`/top_restore`) — Вернуть игрока в топ"
+)
+_UPDATED_ADMIN_COMMANDS = (
+    "• `/setup_channels` (`!setup_channels`) — Настройка каналов и диагностика прав\n"
+    "• `/db_backup action:full` / `/db_backup action:verify` — Создать архив БД с транскриптами или проверить его\n"
+    "• `/rules_sync` (`!rules_sync`) — Опубликовать актуальный свод правил"
+)
 
 
 def parse_schedule_time(raw: str) -> Optional[float]:
@@ -96,7 +108,7 @@ def build_overview_embed(guild: Optional[discord.Guild], is_staff: bool) -> disc
     embed.add_field(
         name="Доступные категории",
         value=(
-            "• **Сервер Minecraft** — Онлайн, статистика игроков, мир, TPS и координаты\n"
+            "• **Сервер Minecraft** — Онлайн, профили игроков, топ и координаты\n"
             "• **Поддержка и тикеты** — Создание и управление персональными обращениями\n"
             "• **Утилиты Discord** — Аватары, профили участников, напоминания и сервер\n"
             "• **О проекте** — Адрес подключения, ссылка на правила и сайт"
@@ -105,7 +117,7 @@ def build_overview_embed(guild: Optional[discord.Guild], is_staff: bool) -> disc
     )
     embed.add_field(
         name="Поддерживаемые префиксы",
-        value="Все команды работают через обычный префикс `!` (включая русские команды) и через слэш `/`.",
+        value="Вводите команды с `!` или выбирайте доступные слэш-команды через `/`.",
         inline=False,
     )
 
@@ -134,20 +146,11 @@ def build_bridge_embed(guild: Optional[discord.Guild]) -> discord.Embed:
         name="Статистика и профили",
         value=(
             "• `!online` (`!онлайн`) — Список игроков в сети и текущий TPS\n"
-            "• `!top [категория] [сезон]` (`!топ`, `!лидеры`, `/top_archive`) — Таблица лидеров (`3 сезон` и `4 сезон`)\n"
+            "• `!top [категория] [сезон]` (`!топ`, `!лидеры`, `!top_archive`) — Таблица лидеров (`3 сезон` и `4 сезон`)\n"
             "• `!profile [ник]` (`!профиль`, `!стата`) — Карточка игрока (скин, руды, K/D, дата первого входа)\n"
             "• `/playtime [ник]` (`!время_в_игре`) — Время в игре за текущий сезон и место в топе\n"
             "• `!skin <ник>` (`!скин`) — Рендер скина и ссылка на исходный файл скина\n"
             "• `!deaths` (`!смерти`) — Таблица смертей («Премия Дарвина»)"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Мир и окружение",
-        value=(
-            "• `!world` (`!мир`) — Игровое время, день мира, погода, фаза луны и TPS\n"
-            "• `!tps` (`!тпс`) — Детальный мониторинг TPS, задержки тиков (MSPT) и оперативной памяти\n"
-            "• `!time` (`!время`) — Текущий час и погода в верхнем мире"
         ),
         inline=False,
     )
@@ -219,7 +222,7 @@ def build_utility_embed(guild: Optional[discord.Guild]) -> discord.Embed:
         name="Инструменты",
         value=(
             "• `!roll [макс]` (`!рандом`, `!ролл`) — Случайное число от 1 до 100 (или N)\n"
-            "• `!remind <время> <текст>` (`!напомни`) — Установить напоминание (например: `10m`, `2h`, `1d`)"
+            "• `/remind` (`!remind <время> <текст>`, `!напомни`) — Напоминание (например: `10m`, `2h`, `1d`)"
         ),
         inline=False,
     )
@@ -303,7 +306,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     embed.add_field(
         name="Управление тикетами",
         value=(
-            "• `!history` — Список всех активных тикетов\n"
+            "• `/history` — Приватный список активных тикетов\n"
+            "• `/ticket_duty` — Смена, пауза или обычная очередь\n"
             "• `/user_tickets <ник/ID>` — Приватный просмотр тикетов пользователя и их содержимого\n"
             "• `!ticketban @user [причина]` — Запретить создание тикетов\n"
             "• `!ticketunban @user` — Снять запрет на тикеты"
@@ -321,8 +325,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             "• `!chunks` — Диагностика нагрузки чанков и мобов\n"
             "• `!automod [on/off]` — Переключение фильтра ссылок и рекламы\n"
             "• `!online` — Онлайн, TPS и список игроков (состояние моста)\n"
-            "• `!mban` / `!mbanip` — Бан; укажите срок перед причиной: `!mbanip Steve 7d п. 3.4`\n"
-            "• `!mmute` / `!mmuteip` — Мут; `!munban[ip]` / `!munmute[ip]` — Снятие наказания\n"
+            "• `/mban` / `/mbanip` — Бан; для формы запустите команду без параметров\n"
+            "• `/mmute` / `/mmuteip` — Мут; `/munbanip` / `/munmuteip` — Снять наказание по IP\n"
             "• `/nodes` (`!ноды`) — Статус и нагрузка контейнеров Pterodactyl\n"
             "• `!sync_mute_role` — Настроить запреты роли мута по всем каналам\n"
             "• `!пост <время> <текст>` / `!посты` / `!отменить_пост <id>` — Отложенные объявления"
@@ -346,14 +350,11 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     embed.add_field(
         name="Управление, бэкапы и ивенты",
         value=(
-            "• `!setup_channels` — Единая настройка всех каналов бота и категории тикетов\n"
             "• `!db_backup [now|list|send|channel]` — Бэкап и ротация базы данных `tickets.db`\n"
             "• `/ticket_reply [add|list|remove|test]` — Автоответы в тикетах (точные и похожие фразы)\n"
             "• `/ticket_roles` — Просмотр всех ролей доступа и пинга в тикетах\n"
             "• `/giveaway` — GUI-конструктор создания и запуска розыгрышей\n"
-            "• `/top_reset` / `/rules_sync` — Закрытие сезона топа / синхронизация правил\n"
-            "• `/top_remove` / `/top_restore` — Скрыть или вернуть игрока в топе сезона\n"
-            "• `/log_settings` — Включить или выключить категории журналов"
+            "• `!top_reset` — Закрыть сезон топа"
         ),
         inline=False,
     )
@@ -370,6 +371,8 @@ def build_mod_help_embed(guild: Optional[discord.Guild]) -> discord.Embed:
         ),
         inline=False,
     )
+    embed.add_field(name="Новые команды администрации", value=_NEW_ADMIN_COMMANDS, inline=False)
+    embed.add_field(name="Обновлённые инструменты", value=_UPDATED_ADMIN_COMMANDS, inline=False)
 
     return embed
 
@@ -379,7 +382,7 @@ class HelpSelect(discord.ui.Select):
         options = [
             discord.SelectOption(label="Главная", value="overview", description="Обзор всех разделов и возможностей"),
             discord.SelectOption(label="Поддержка и тикеты", value="tickets", description="Создание и управление обращениями"),
-            discord.SelectOption(label="Сервер Minecraft", value="bridge", description="Онлайн, статистика, профили, мир, топы"),
+            discord.SelectOption(label="Сервер Minecraft", value="bridge", description="Онлайн, статистика, профили и топы"),
             discord.SelectOption(label="Утилиты Discord", value="utility", description="Профили, аватарки, напоминания, рандом"),
             discord.SelectOption(label="О проекте", value="info", description="IP адрес, правила, донат и статус бота"),
         ]
@@ -441,7 +444,7 @@ class HelpSearchModal(discord.ui.Modal, title="Поиск команды"):
         matches = []
         seen = set()
         for cmd in self.bot.commands:
-            if cmd.hidden or cmd.name in seen:
+            if cmd.hidden or cmd.name in seen or cmd.name in _HELP_EXCLUDED_COMMANDS:
                 continue
             desc = (cmd.description or "").strip()
             aliases = [a.lower() for a in getattr(cmd, "aliases", [])]
@@ -449,7 +452,8 @@ class HelpSearchModal(discord.ui.Modal, title="Поиск команды"):
             if q in haystack:
                 seen.add(cmd.name)
                 sig = f" {cmd.signature}" if cmd.signature else ""
-                matches.append(f"• `/{cmd.name}{sig}` — {desc or 'без описания'}")
+                prefix = "/" if getattr(cmd, "app_command", None) is not None else "!"
+                matches.append(f"• `{prefix}{cmd.name}{sig}` — {desc or 'без описания'}")
                 if len(matches) >= 12:
                     break
 
@@ -494,7 +498,8 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
         return AG.embed(
             title="Персонал • Тикеты и поддержка",
             description=(
-                "• `!history` — Список всех активных тикетов\n"
+                "• `/history` — Приватный список активных тикетов\n"
+                "• `/ticket_duty` — Выбрать смену, паузу или обычную очередь\n"
                 "• `/user_tickets <ник/ID>` — Приватная история обращений игрока\n"
                 "• `!ticketban @user [причина]` / `!ticketunban @user` — ЧС тикетов\n"
                 "• `!ticket_ping_role` — Меню ролей пинга по темам тикетов\n"
@@ -510,10 +515,11 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
         return AG.embed(
             title="Персонал • Сервер Minecraft и прокси",
             description=(
-                "• `!mban <ник> [причина]` / `!mbanip <ник/IP> [причина]` — Бан на прокси\n"
-                "• `!munban <ник>` / `!munbanip <ник/IP>` — Разбан на прокси\n"
-                "• `!mmute <ник> [срок/причина]` / `!mmuteip <ник/IP>` — Мут на прокси\n"
-                "• `!munmute <ник>` / `!munmuteip <ник/IP>` — Размут на прокси\n"
+                "• `/mban` / `/mbanip` — Бан; без параметров откроется форма со сроком\n"
+                "• `/munban` / `/munbanip` — Разбан на прокси\n"
+                "• `/mmute` / `/mmuteip` — Мут; без параметров откроется форма со сроком\n"
+                "• `/munmute` / `/munmuteip` — Размут на прокси\n"
+                "• Префиксный пример: `!mbanip Steve 7d п. 3.4`\n"
                 "• `!maintenance [on/off/таймер]` (`!техработы`) — Режим техработ\n"
                 "• `!bc <текст>` (`!announce`) — Объявление в чат Minecraft\n"
                 "• `!invsee <ник>` / `!endersee <ник>` / `!chunks` — Инвентари и чанки\n"
@@ -542,6 +548,15 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
             thumbnail=guild_icon,
         )
 
+    if section == "admin":
+        return AG.embed(
+            title="Персонал • Управление сервером",
+            description=f"**Новые команды**\n{_NEW_ADMIN_COMMANDS}\n\n**Обновлённые инструменты**\n{_UPDATED_ADMIN_COMMANDS}",
+            footer="Vanilla Land • Администрация",
+            footer_icon=guild_icon,
+            thumbnail=guild_icon,
+        )
+
     return AG.embed(
         title="Справочник персонала • Vanilla Land",
         description=(
@@ -549,7 +564,8 @@ def build_mod_section_embed(guild: Optional[discord.Guild], section: str) -> dis
             "• **Модерация чата и голоса** — муты, баны, очистка, каналы\n"
             "• **Тикеты и поддержка** — история, ЧС, пинги по категориям\n"
             "• **Minecraft и прокси** — `!mban`/`!mmute`, досье, инвентари, `/nodes`\n"
-            "• **Безопасность и автопосты** — диагностика, паника, отложенные посты"
+            "• **Безопасность и автопосты** — диагностика, паника, отложенные посты\n"
+            "• **Управление сервером** — новые команды для тем тикетов, журналов и топа"
         ),
         footer="Vanilla Land • Персонал",
         footer_icon=guild_icon,
@@ -564,9 +580,10 @@ class ModHelpSelect(discord.ui.Select):
         options = [
             discord.SelectOption(label="Обзор разделов", value="overview", description="Общая памятка для персонала"),
             discord.SelectOption(label="Модерация чата и голоса", value="chat", description="!mute, !ban, !kick, !clear, !sync_mute_role"),
-            discord.SelectOption(label="Тикеты и поддержка", value="tickets", description="!history, /user_tickets, !ticket_ping_role"),
+            discord.SelectOption(label="Тикеты и поддержка", value="tickets", description="/history, /ticket_duty, /user_tickets"),
             discord.SelectOption(label="Minecraft и прокси", value="mc", description="!mban, !mmute, !invsee, !endersee, /nodes"),
             discord.SelectOption(label="Безопасность и автопосты", value="security", description="/healthcheck, !automod, !пост, /panic_whitelist"),
+            discord.SelectOption(label="Управление сервером", value="admin", description="Темы тикетов, журналы, топ, каналы и бэкапы"),
         ]
         super().__init__(placeholder="Выберите раздел персонала...", min_values=1, max_values=1, options=options)
 

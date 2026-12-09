@@ -55,15 +55,18 @@ def choose_staff_rotation(
     """Балансирует первичные назначения по ролям и чередует сопоставимые пары."""
     mod_counts = history.get('mod', {})
     helper_counts = history.get('helper', {})
+    duty = history.get('duty', {})
+    moderators = [member for member in moderators if duty.get(str(member.id)) != 'pause']
+    helpers = [member for member in helpers if duty.get(str(member.id)) != 'pause']
     last_pairs = {tuple(pair): index for index, pair in enumerate(history.get('recent', []))}
 
     def rank(pair: tuple[discord.Member | None, discord.Member | None]) -> tuple:
         mod, helper = pair
         ids = (mod.id if mod else 0, helper.id if helper else 0)
         assignments = (mod_counts.get(str(ids[0]), 0), helper_counts.get(str(ids[1]), 0))
-        offline = sum(member.status == discord.Status.offline for member in pair if member is not None)
+        on_duty = sum(duty.get(str(member_id)) == 'active' for member_id in ids)
         active = sum(open_counts.get(member_id, 0) for member_id in ids)
-        return (offline, sum(assignments), last_pairs.get(ids, -1), active, assignments, ids)
+        return (-on_duty, sum(assignments), last_pairs.get(ids, -1), active, assignments, ids)
 
     pairs = ((mod, helper) for mod in moderators for helper in helpers if mod.id != helper.id)
     best = min(pairs, key=rank, default=None)
